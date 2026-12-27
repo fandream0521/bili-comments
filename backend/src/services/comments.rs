@@ -1,14 +1,6 @@
+pub use crate::store::CommentQuery as Query;
 use crate::{domain::Row, store::Store};
 use anyhow::Result;
-pub struct Query<'a> {
-    pub bv: &'a str,
-    pub uid: &'a str,
-    pub text: &'a str,
-    pub from: &'a str,
-    pub to: &'a str,
-    pub source: &'a str,
-    pub thread: bool,
-}
 pub struct Results {
     pub rows: Vec<Row>,
     pub participants: usize,
@@ -16,17 +8,11 @@ pub struct Results {
 }
 impl Query<'_> {
     pub fn load(&self, db: &Store) -> Result<Results> {
-        let mut rows = db.list_source(
-            self.bv,
-            self.uid.trim(),
-            self.text.trim(),
-            self.from,
-            self.to,
-            self.source,
-        )?;
-        if self.thread {
-            rows.retain(|r| r.item.root == self.text || r.item.id == self.text);
-        }
+        let rows = db.matching_comments(&Query {
+            uid: self.uid.trim(),
+            text: self.text.trim(),
+            ..*self
+        })?;
         Ok(Results {
             rows,
             participants: db.participants(self.bv, self.from, self.to)?,

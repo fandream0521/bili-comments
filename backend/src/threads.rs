@@ -18,6 +18,7 @@ impl Thread {
 #[derive(Default, Clone)]
 pub struct Folds {
     default: Option<bool>,
+    controls: Option<(bool, bool)>,
     changes: HashMap<Key, bool>,
     limits: HashMap<Key, usize>,
 }
@@ -38,9 +39,11 @@ impl Folds {
     pub fn set(&mut self, key: &Key, open: bool) {
         self.limits.remove(key);
         self.changes.insert(key.clone(), open);
+        self.controls = None;
     }
     pub fn all(&mut self, open: bool) {
         self.default = Some(open);
+        self.controls = None;
         self.changes.clear();
         self.limits.clear();
     }
@@ -57,6 +60,26 @@ pub struct Feed {
     pub epoch: u64,
 }
 impl Feed {
+    /// Only fold changes and a new result set affect these buttons.
+    pub fn fold_controls(&mut self) -> (bool, bool) {
+        if let Some(state) = self.folds.controls {
+            return state;
+        }
+        let (mut open, mut close) = (false, false);
+        for g in &self.groups {
+            if g.main.is_none() || g.replies.is_empty() {
+                continue;
+            }
+            let shown = self.folds.visible(&g.key, g.replies.len());
+            open |= shown < g.replies.len();
+            close |= shown > 0;
+            if open && close {
+                break;
+            }
+        }
+        self.folds.controls = Some((open, close));
+        (open, close)
+    }
     pub fn reset(&mut self) {
         self.page = 0;
         self.epoch = self.epoch.wrapping_add(1);
@@ -67,10 +90,9 @@ impl Feed {
         self.groups.clear();
         self.targets.clear();
         let mut roots = HashMap::new();
-        let mut authors = HashMap::new();
+        self.folds.controls = None;
         for (i, r) in rows.iter().enumerate() {
             let c = &r.item;
-            authors.insert((r.bv.as_str(), c.id.as_str()), c.name.as_str());
             let root = if c.root.is_empty() { &c.id } else { &c.root };
             let index = *roots.entry((&r.bv, root)).or_insert_with(|| {
                 let idx = self.groups.len();
@@ -87,6 +109,26 @@ impl Feed {
                 self.groups[index].replies.push(i);
             }
         }
+        drop(roots);
+        // Only index authors who are actually addressed. Most direct replies
+        // already display their root, and need no additional name lookup.
+        let mut authors = HashMap::new();
+        for t in &self.groups {
+            for &i in &t.replies {
+                let row = &rows[i];
+                let c = &row.item;
+                if !c.parent.is_empty() && (c.parent != c.root || t.main.is_none()) {
+                    authors.insert((row.bv.as_str(), c.parent.as_str()), None);
+                }
+            }
+        }
+        if !authors.is_empty() {
+            for r in rows {
+                if let Some(slot) = authors.get_mut(&(r.bv.as_str(), r.item.id.as_str())) {
+                    *slot = Some(r.item.name.as_str());
+                }
+            }
+        }
         for t in &mut self.groups {
             t.replies.sort_by(|&a, &b| {
                 (&rows[a].item.time, &rows[a].item.id).cmp(&(&rows[b].item.time, &rows[b].item.id))
@@ -98,8 +140,8 @@ impl Feed {
                     continue;
                 }
                 let target = match authors.get(&(r.bv.as_str(), c.parent.as_str())) {
-                    Some(name) => Some((*name).to_owned()),
-                    None => db.author(&r.bv, &c.parent)?,
+                    Some(Some(name)) => Some((*name).to_owned()),
+                    _ => db.author(&r.bv, &c.parent)?,
                 };
                 if let Some(name) = target {
                     self.targets.insert(i, name);

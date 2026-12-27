@@ -1,0 +1,108 @@
+//! Explicit synthetic disk benchmark. Never opens the application data directory.
+use super::*;
+use crate::{calendar::Date, services::comments::Query, threads::Feed};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn timed<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let begin = Instant::now();
+    let out = f()?;
+    println!("{name}: {} ms", begin.elapsed().as_millis());
+    Ok(out)
+}
+
+#[test]
+#[ignore = "磁盘压力测试，在临时目录生成百万条合成评论"]
+fn million_comments() -> Result<()> {
+    let path = std::env::temp_dir().join(format!(
+        "bili-bench-{}-{}.db",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    std::fs::File::create_new(&path)?;
+    let mut db = Store::open(&path)?;
+    timed("seed", || {
+        // Batches of 10k per video. Each author appears in ten videos.
+        let tx = db.0.transaction()?;
+        for n in 0..100 {
+            let bv = format!("BV{n:010}");
+            tx.execute("INSERT INTO videos VALUES(?1,'合成视频',10000,0)", [&bv])?;
+            tx.execute(
+                "WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<9999),
+                sample AS (SELECT i, ?2*10000+i+1 AS id, (?2*10000+i)%100000+1 AS uid FROM seq)
+                INSERT INTO comments SELECT ?1,id,uid,'用户'||uid,
+                CASE WHEN i=0 THEN '唯一关键字' ELSE '合成评论正文，验证跨视频检索和分组。' END,
+                CASE WHEN i%5=0 THEN '' ELSE id-i%5 END,
+                CASE WHEN i%5=0 THEN '' WHEN i%5=4 THEN id-1 ELSE id-i%5 END,
+                printf('2026-12-%02d 10:%02d',?2%28+1,i%60),i%37 FROM sample",
+                params![bv, n],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })?;
+    drop(db);
+    println!("db bytes: {}", std::fs::metadata(&path)?.len());
+    db = timed("reopen", || Store::open(&path))?;
+    let bv = "BV0000000000";
+    let all = Query {
+        bv: "",
+        uid: "",
+        text: "",
+        from: "",
+        to: "",
+        source: "",
+        thread: false,
+    };
+    let page = timed("single_video", || Query { bv, ..all }.load(&db))?;
+    assert_eq!(page.rows.len(), 10000);
+    assert_eq!(page.participants, 10000);
+    let thread = timed("exact_thread", || {
+        Query {
+            bv,
+            text: "1",
+            thread: true,
+            ..all
+        }
+        .load(&db)
+    })?;
+    assert_eq!(thread.rows.len(), 5);
+    let uid = timed("uid_lookup", || db.list("", "1", ""))?;
+    assert_eq!(uid.len(), 10);
+    let filtered = timed("uid_view", || Query { uid: "1", ..all }.load(&db))?;
+    assert_eq!(filtered.rows.len(), 10);
+    assert_eq!(filtered.participants, 100000);
+    assert_eq!(
+        timed("keyword", || db.list("", "", "唯一关键字"))?.len(),
+        100
+    );
+    let people = timed("users", || db.users())?;
+    assert_eq!(people.len(), 100000);
+    assert!(people.iter().all(|u| u.total == 10 && u.videos == 10));
+    drop(people);
+    let stats = timed("stats", || {
+        db.stats("", 0, Date::new(2026, 12, 31).unwrap())
+    })?;
+    assert_eq!(stats.counts.posts, 1000000);
+    assert_eq!(stats.counts.users, 100000);
+    assert_eq!(stats.cross_video, 100000);
+    drop(stats);
+    let rows = timed("all_view", || all.load(&db))?;
+    assert_eq!(rows.rows.len(), 1000000);
+    assert_eq!(rows.counts, (200000, 800000));
+    let mut feed = Feed::default();
+    timed("group_sort", || feed.rebuild(&rows.rows, &db))?;
+    assert_eq!(feed.groups.len(), 200000);
+    assert_eq!(feed.targets.len(), 200000);
+    drop(feed);
+    drop(rows);
+    let mut page: Page = serde_json::from_value(
+        serde_json::json!({"bv":bv,"title":"合成视频","gate":false,"rows":[]}),
+    )?;
+    page.rows = db.list(bv, "", "")?.into_iter().map(|r| r.item).collect();
+    assert_eq!(timed("resync_10k", || db.save(&page))?, 0);
+    assert_eq!(db.counts("")?, (200000, 800000));
+    timed("integrity", || db.integrity())?;
+    drop(db);
+    std::fs::remove_file(path)?;
+    Ok(())
+}

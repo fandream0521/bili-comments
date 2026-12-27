@@ -2,7 +2,7 @@
 
 Windows 原生 Rust 桌面应用，使用 [CPUI 0.4.0](https://cpui.io/zh-cn/) 组件。WebView2 在后台加载视频，主界面只展示评论数据。只有主动登录时会弹出 B 站官方窗口。需安装 Microsoft Edge WebView2 Runtime。
 
-## 首个公开版本 0.0.1
+## 当前版本 0.0.2
 
 支持按 BV 号或关键词收录评论、跨视频查询用户、统计分析、知识库审核和 AI 回复草稿。自动回复目前仅支持本地演练。游客只能读取站点提供的预览，登录也无法保证获取所有评论。
 
@@ -13,7 +13,7 @@ Windows 原生 Rust 桌面应用，使用 [CPUI 0.4.0](https://cpui.io/zh-cn/) �
 
 ## 快速开始
 
-1. 打开 [Windows 发布页](https://github.com/fandream0521/bili-comments/releases)，下载对应版本的 EXE。可用 PowerShell 的 `Get-FileHash .\bili-comments-v0.0.1.exe` 与该版 .sha256 文件对照。
+1. 打开 [Windows 发布页](https://github.com/fandream0521/bili-comments/releases)，下载对应版本的 EXE。可用 PowerShell 的 `Get-FileHash .\bili-comments-v0.0.2.exe` 与该版 .sha256 文件对照。
 2. 打开程序，在评论库粘贴 BV 号或视频链接。首次使用可先以游客身份试用。
 3. 展开一条评论查看回复，或打开「用户列表」按 UID 查看本机已收录的讨论。需要更多数据时，在设置中使用官方登录窗口。
 4. 在「统计分析」中选择视频和日期。下图使用合成数据演示正反面统计，尚未分类的条目单独显示。
@@ -231,6 +231,8 @@ CSV 和 JSON 每份最多 10,000 条记录，每条含字段名最多 4,000 字�
 站点统计与实际保存数量分开展示。访客模式只能读取网站提供的预览。登录后仍可能受到页面加载、访问权限、折叠或删除等限制，无法保证完整采集。
 
 ## 本地构建与测试
+
+[架构审查和百万条评论测试报告](docs/performance-0.0.2.md) 给出了测试命令、数据组成、耗时和适用范围。
 
 在 Windows 上使用 Rust MSVC 工具链和 Visual Studio C++ 构建工具，需安装 Windows SDK 以编译图标资源。
 

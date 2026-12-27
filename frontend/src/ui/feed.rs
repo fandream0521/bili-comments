@@ -366,23 +366,7 @@ fn render_threads(
 }
 impl Library {
     pub(super) fn discussion_controls(&mut self, ui: &mut Ui<'_>) {
-        let mut can_open = false;
-        let mut can_close = false;
-        for g in &self.comments_view.feed.groups {
-            if g.main.is_none() {
-                continue;
-            }
-            let shown = self
-                .comments_view
-                .feed
-                .folds
-                .visible(&g.key, g.replies.len());
-            can_open |= shown < g.replies.len();
-            can_close |= shown > 0;
-            if can_open && can_close {
-                break;
-            }
-        }
+        let (can_open, can_close) = self.comments_view.feed.fold_controls();
         if ui
             .button("全部展开")
             .icon(Icon::ChevronDown)

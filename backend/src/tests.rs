@@ -303,6 +303,11 @@ fn threads_group_by_video_and_keep_nested_targets() {
     let mut feed = Feed::default();
     feed.rebuild(&rows, &db).unwrap();
     assert_eq!(feed.groups.len(), 2);
+    assert_eq!(feed.fold_controls(), (false, true));
+    feed.folds.all(false);
+    assert_eq!(feed.fold_controls(), (true, false));
+    feed.folds.set(&feed.groups[0].key, true);
+    assert_eq!(feed.fold_controls(), (true, true));
     let t = &feed.groups[0];
     assert_eq!(t.replies.len(), 2);
     assert_eq!(rows[t.main.unwrap()].item.id, "11");
@@ -311,6 +316,7 @@ fn threads_group_by_video_and_keep_nested_targets() {
     assert!(!feed.targets.contains_key(&t.replies[0]));
     let hits = db.list(&page.bv, "", "13").unwrap();
     feed.rebuild(&hits, &db).unwrap();
+    assert_eq!(feed.fold_controls(), (false, false));
     assert!(feed.groups[0].main.is_none());
     assert_eq!(feed.groups[0].replies.len(), 1);
     assert_eq!(feed.targets[&0], "路人");
@@ -1012,5 +1018,103 @@ fn v2_sentiment_resume_and_ratio() -> anyhow::Result<()> {
     std::fs::remove_file(file)?;
     std::fs::remove_file(path)?;
     std::fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[test]
+fn resync_fills_missing_metadata_without_reassigning_known_authors() -> anyhow::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut p = sample("BV1pjmDznE1N");
+    p.rows[1].uid.clear();
+    p.rows[1].parent.clear();
+    p.rows[1].time.clear();
+    db.save(&p)?;
+    p.rows[1].uid = "24".into();
+    p.rows[1].parent = "11".into();
+    p.rows[1].time = "2026-12-25 12:00".into();
+    let mut changes = Changes::default();
+    db.merge(&p, &mut changes)?;
+    assert_eq!(changes.updated(), 1);
+    let found = db.list(&p.bv, "24", "")?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].item.parent, "11");
+    assert_eq!(found[0].item.time, p.rows[1].time);
+    p.rows[1].uid = "88".into();
+    p.rows[1].parent.clear();
+    p.rows[1].time.clear();
+    db.save(&p)?;
+    let stored = db.find(&p.bv, "12")?.unwrap();
+    assert_eq!(stored.item.uid, "24");
+    assert_eq!(stored.item.parent, "11");
+    assert_eq!(stored.item.time, "2026-12-25 12:00");
+    Ok(())
+}
+
+#[test]
+fn exact_thread_keeps_scope_and_ignores_matching_text() -> anyhow::Result<()> {
+    use crate::services::comments::Query;
+    let mut db = Store::open(":memory:")?;
+    let mut p = sample("BV1pjmDznE1N");
+    let mut extra = p.rows[0].clone();
+    extra.id = "19".into();
+    extra.body = "提到 11".into();
+    p.rows.push(extra);
+    for r in &mut p.rows {
+        r.time = "2026-12-25 12:00".into();
+    }
+    db.save(&p)?;
+    db.save(&sample("BV1GJ411x7h7"))?;
+    let query = Query {
+        bv: &p.bv,
+        uid: "",
+        text: "11",
+        from: "",
+        to: "",
+        source: "本地",
+        thread: true,
+    };
+    let result = query.load(&db)?;
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|r| r.item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["12", "11"]
+    );
+    assert_eq!(result.participants, 2);
+    assert_eq!(result.counts, (2, 1));
+    assert_eq!(Query { uid: "24", ..query }.load(&db)?.rows.len(), 1);
+    assert_eq!(
+        Query {
+            thread: false,
+            ..query
+        }
+        .load(&db)?
+        .rows
+        .len(),
+        3
+    );
+    assert!(
+        Query {
+            source: "导入",
+            ..query
+        }
+        .load(&db)?
+        .rows
+        .is_empty()
+    );
+    assert!(
+        Query {
+            from: "2026-12-26",
+            to: "2026-12-27",
+            ..query
+        }
+        .load(&db)?
+        .rows
+        .is_empty()
+    );
+    assert_eq!(db.participants(&p.bv, "2026-12-26", "2026-12-27")?, 0);
+    assert_eq!(db.participants("", "2026-12-25", "2026-12-26")?, 2);
     Ok(())
 }

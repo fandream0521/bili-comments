@@ -12,8 +12,20 @@ pub mod roles;
 mod sentiment;
 pub mod stats;
 pub mod tasks;
+#[cfg(test)]
+mod volume;
 
 pub use crate::domain::{Comment, Emote, Media, Row, User, Video, parse_bv};
+pub struct CommentQuery<'a> {
+    pub bv: &'a str,
+    pub uid: &'a str,
+    pub text: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub source: &'a str,
+    pub thread: bool,
+}
+
 pub type Threads = std::collections::HashMap<String, usize>;
 
 #[derive(Default, Debug)]
@@ -89,19 +101,26 @@ impl Store {
         self.users_in("", "", "")
     }
     pub fn users_in(&self, bv: &str, from: &str, to: &str) -> Result<Vec<User>> {
-        let mut stmt = self.0.prepare_cached(
+        // A single-video ranking still reports all videos in the period.
+        let videos = if bv.is_empty() {
+            "count(DISTINCT c.bv)"
+        } else {
+            "(SELECT count(DISTINCT b.bv) FROM comments b WHERE b.uid=c.uid
+                      AND (?2='' OR (b.time>=?2 AND b.time<?3)))"
+        };
+        let scope = if bv.is_empty() { "?1=''" } else { "c.bv=?1" };
+        let mut stmt = self.0.prepare_cached(&format!(
             "SELECT c.uid,
                     coalesce((SELECT name FROM comments
                               WHERE uid=c.uid AND trim(name)<>''
                               ORDER BY time DESC, rowid DESC LIMIT 1), '未命名用户'),
-                    count(*), (SELECT count(DISTINCT b.bv) FROM comments b WHERE b.uid=c.uid
-                      AND (?2='' OR (b.time>=?2 AND b.time<?3))), count(*) FILTER(WHERE root=''),
+                    count(*), {videos}, count(*) FILTER(WHERE root=''),
                     sum(likes), coalesce(min(nullif(time,'')),''), max(time)
              FROM comments c
              WHERE uid<>'' AND uid<>'0' AND uid NOT GLOB '*[^0-9]*'
-               AND (?1='' OR c.bv=?1) AND (?2='' OR (c.time>=?2 AND c.time<?3))
+               AND {scope} AND (?2='' OR (c.time>=?2 AND c.time<?3))
              GROUP BY uid",
-        )?;
+        ))?;
         let users = stmt.query_map([bv, from, to], |r| {
             Ok(User {
                 uid: r.get(0)?,
@@ -258,7 +277,18 @@ impl Store {
         {
             let mut insert =
                 tx.prepare_cached("INSERT OR IGNORE INTO comments VALUES(?,?,?,?,?,?,?,?,?)")?;
-            let mut update=tx.prepare_cached("UPDATE comments SET name=?1,body=?2,likes=?3 WHERE bv=?4 AND id=?5 AND (name<>?1 OR body<>?2 OR likes<>?3)")?;
+            // A later page can fill gaps in a preview, but must never overwrite
+            // an established identity or move a reply to another discussion.
+            let mut update = tx.prepare_cached(
+                "UPDATE comments SET name=?1,body=?2,likes=?3,
+                    uid=CASE WHEN uid IN ('','0') AND ?6 NOT IN ('','0') THEN ?6 ELSE uid END,
+                    time=CASE WHEN time='' THEN ?7 ELSE time END,
+                    parent=CASE WHEN parent='' AND root<>'' AND root=?9 THEN ?8 ELSE parent END
+                 WHERE bv=?4 AND id=?5 AND (name<>?1 OR body<>?2 OR likes<>?3
+                    OR (uid IN ('','0') AND ?6 NOT IN ('','0'))
+                    OR (time='' AND ?7<>'')
+                    OR (parent='' AND root<>'' AND root=?9 AND ?8<>''))",
+            )?;
             let mut save_media = tx.prepare_cached(
                 "INSERT INTO comment_media VALUES(?,?,?) ON CONFLICT(bv,id)
                  DO UPDATE SET media=excluded.media WHERE media<>excluded.media",
@@ -287,7 +317,11 @@ impl Store {
                     p.bv, c.id, c.uid, c.name, c.body, c.root, c.parent, c.time, c.likes
                 ])? == 0
                 {
-                    if update.execute(params![c.name, c.body, c.likes, p.bv, c.id])? + media > 0 {
+                    if update.execute(params![
+                        c.name, c.body, c.likes, p.bv, c.id, c.uid, c.time, c.parent, c.root
+                    ])? + media
+                        > 0
+                    {
                         changed.push((&c.id, false));
                     }
                 } else {
@@ -329,17 +363,70 @@ impl Store {
         to: &str,
         source: &str,
     ) -> Result<Vec<Row>> {
-        // Keep exact UID lookups eligible for the author index.
-        let video = if bv.is_empty() { "?1=''" } else { "c.bv=?1" };
-        let author = if uid.is_empty() { "?2=''" } else { "c.uid=?2" };
-        let mut stmt=self.0.prepare_cached(&format!("SELECT c.bv,v.title,c.id,c.uid,c.name,c.body,c.root,c.parent,c.time,c.likes,m.media FROM comments c JOIN videos v ON c.bv=v.bv
-            LEFT JOIN comment_media m ON m.bv=c.bv AND m.id=c.id
-            WHERE {video} AND {author} AND (?6='' OR (?6='未记录来源' AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.bv=c.bv AND o.id=c.id)) OR EXISTS(SELECT 1 FROM observations o WHERE o.bv=c.bv AND o.id=c.id AND o.source=?6)) AND (?4='' OR (c.time>=?4 AND c.time<?5)) AND (?3='' OR instr(c.body,?3)>0 OR instr(v.title,?3)>0 OR instr(c.name,?3)>0 OR c.id=?3 OR c.root=?3 OR c.bv=?3) ORDER BY c.rowid DESC"))?;
-        let rows = stmt.query_map(params![bv, uid, q, from, to, source], read_row)?;
+        self.matching_comments(&CommentQuery {
+            bv,
+            uid,
+            text: q,
+            from,
+            to,
+            source,
+            thread: false,
+        })
+    }
+
+    pub(crate) fn matching_comments(&self, q: &CommentQuery<'_>) -> Result<Vec<Row>> {
+        // Bind every user value. Separate exact matches so SQLite can use
+        // (bv,id), (bv,root) and the author index instead of scanning bodies.
+        let video = if q.bv.is_empty() { "?1=''" } else { "c.bv=?1" };
+        let author = if q.uid.is_empty() {
+            "?2=''"
+        } else {
+            "c.uid=?2"
+        };
+        let search = if q.thread && !q.bv.is_empty() {
+            "c.rowid IN (SELECT rowid FROM comments WHERE bv=?1 AND id=?3
+              UNION ALL SELECT rowid FROM comments WHERE bv=?1 AND root=?3)"
+        } else if q.thread {
+            "(c.id=?3 OR c.root=?3)"
+        } else {
+            "(?3='' OR instr(c.body,?3)>0 OR instr(v.title,?3)>0 OR instr(c.name,?3)>0
+              OR c.id=?3 OR c.root=?3 OR c.bv=?3)"
+        };
+        let mut stmt = self.0.prepare_cached(&format!(
+            "SELECT c.bv,v.title,c.id,c.uid,c.name,c.body,c.root,c.parent,c.time,c.likes,m.media
+             FROM comments c JOIN videos v ON c.bv=v.bv
+             LEFT JOIN comment_media m ON m.bv=c.bv AND m.id=c.id
+             WHERE {video} AND {author} AND {search}
+               AND (?4='' OR (c.time>=?4 AND c.time<?5))
+               AND (?6='' OR (?6='未记录来源' AND NOT EXISTS(
+                   SELECT 1 FROM observations o WHERE o.bv=c.bv AND o.id=c.id))
+                 OR EXISTS(SELECT 1 FROM observations o WHERE o.bv=c.bv AND o.id=c.id AND o.source=?6))
+             ORDER BY c.rowid DESC"
+        ))?;
+        let rows = stmt.query_map([q.bv, q.uid, q.text, q.from, q.to, q.source], read_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
     pub fn participants(&self, bv: &str, from: &str, to: &str) -> Result<usize> {
-        Ok(self.0.query_row("SELECT count(DISTINCT uid) FROM comments WHERE (?1='' OR bv=?1) AND (?2='' OR (time>=?2 AND time<?3)) AND uid<>'' AND uid<>'0' AND uid NOT GLOB '*[^0-9]*'",[bv,from,to],|r|r.get(0))?)
+        let video = if bv.is_empty() { "?1=''" } else { "bv=?1" };
+        // Validate each distinct UID once. LIMIT -1 keeps the outer predicate
+        // from being pushed down to every single input row.
+        let period = if from.is_empty() {
+            ""
+        } else {
+            "AND time>=?2 AND time<?3"
+        };
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT DISTINCT uid FROM comments
+            WHERE {video} {period} LIMIT -1)
+            WHERE uid<>'' AND uid<>'0' AND uid NOT GLOB '*[^0-9]*'"
+        );
+        let mut stmt = self.0.prepare_cached(&sql)?;
+        if from.is_empty() {
+            Ok(stmt.query_row([bv], |r| r.get(0))?)
+        } else {
+            Ok(stmt.query_row([bv, from, to], |r| r.get(0))?)
+        }
     }
     pub fn counts(&self, bv: &str) -> Result<(i64, i64)> {
         let filter = if bv.is_empty() { "?1=''" } else { "bv=?1" };
