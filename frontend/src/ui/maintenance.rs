@@ -1,9 +1,11 @@
 use super::*;
 use anyhow::{Result, ensure};
-use std::path::Path;
+use backend::services::storage::{Compaction, Usage};
 
 #[derive(Default)]
 pub(super) struct Data {
+    usage: Usage,
+    compact: Option<Compaction>,
     restore_v2: bool,
     video: bool,
     target: String,
@@ -18,6 +20,9 @@ pub(super) struct Data {
     latest: Option<store::audit::Metrics>,
 }
 impl Data {
+    pub fn confirming(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn reset(&mut self) {
         self.restore_v2 = false;
         self.pending = None;
@@ -32,16 +37,50 @@ enum Action {
     Export,
     Import(String),
     Remove(bool, String),
-    Cache,
+    Cache(bool),
+    Compact,
 }
 fn options(files: Vec<String>) -> Vec<(String, String)> {
     files.into_iter().map(|name| (name.clone(), name)).collect()
 }
-fn size(file: &Path) -> String {
-    let n = std::fs::metadata(file).map_or(0, |m| m.len());
-    format!("{:.2} MiB", n as f64 / (1024. * 1024.))
+fn size(n: u64) -> String {
+    format!("{:.2} MiB", n as f64 / 1048576.)
 }
 impl Library {
+    pub(super) fn compacting(&mut self, ui: &mut Ui<'_>) -> bool {
+        let Some(job) = &self.data.compact else {
+            return false;
+        };
+        if let Some(result) = job.poll() {
+            self.data.compact = None;
+            self.data.loaded = false;
+            self.data.notice = match result {
+                Ok(()) => "数据库压缩完成，完整性检查通过".into(),
+                Err(e) => format!("压缩或校验未完成 · {e}"),
+            };
+            self.users.dirty = true;
+            if let Err(e) = self.refresh() {
+                self.error = e.to_string();
+            }
+            return false;
+        }
+        ui.column()
+            .fill()
+            .items_center()
+            .justify_center()
+            .gap(14)
+            .children(|ui| {
+                ui.spinner();
+                ui.heading("正在检查并压缩数据库");
+                ui.text("请保持程序开启。压缩提交后会再次校验数据。")
+                    .muted();
+                if ui.button("请求取消").outline().clicked() {
+                    job.cancel();
+                }
+            });
+        ui.request_repaint_after(Duration::from_millis(100));
+        true
+    }
     fn data_action(&mut self, action: Action) -> Result<String> {
         ensure!(!self.maintenance_busy(), "请先等待后台任务完成或停止任务");
         let message = match action {
@@ -49,8 +88,17 @@ impl Library {
                 self.db.integrity()?;
                 return Ok("数据库完整性检查通过".into());
             }
-            Action::Cache => {
-                self.images.clear()?;
+            Action::Compact => {
+                self.users.suspend();
+                self.comments_view.pager = Default::default();
+                self.data.compact = Some(self.storage.compact());
+                return Ok(String::new());
+            }
+            Action::Cache(keep_recent) => {
+                self.images.clear(keep_recent)?;
+                if keep_recent {
+                    return Ok("已按下载顺序保留最近 32 MiB 图片".into());
+                }
                 return Ok("图片缓存已清理".into());
             }
             Action::Backup => {
@@ -82,10 +130,6 @@ impl Library {
             }
         };
         self.reset_scoped_views();
-        self.report.sample.clear();
-        self.report.report.clear();
-        self.report.scope.clear();
-        self.report.open = false;
         self.comments_view.show_detail = false;
         self.users = Default::default();
         self.stats = Default::default();
@@ -94,6 +138,8 @@ impl Library {
         self.status.clear();
         self.comments_view.selected = None;
         self.comments_view.export = None;
+        self.load_schedule()?;
+        self.pause_schedule("本地数据已变更，请重新核对目标");
         self.load_videos()?;
         self.comments_view.filters.bv = self
             .catalog
@@ -107,6 +153,7 @@ impl Library {
     fn refresh_data(&mut self) -> Result<()> {
         let d = &mut self.data;
         d.loaded = true;
+        d.usage = self.storage.usage(&self.db)?;
         if self.nav.tab == 4 {
             d.log = self.db.diagnostics()?;
             d.latest = self.db.latest_metrics(
@@ -134,160 +181,274 @@ impl Library {
         let mut action = None;
         let d = &mut self.data;
         let db = self.storage.database();
-        let cache = self.storage.images();
-        ui.column().p(20).w_fill().gap(12).bg(t.surface).bordered().rounded(12).children(|ui| {
-            ui.row().w_fill().items_center().gap(12).children(|ui| {
-                ui.heading(if self.nav.tab == 4 { "运行诊断" } else { "本地数据" });
-                ui.spacer();
-                if ui.button("刷新").small().outline().clicked() {
-                    d.loaded = false;
-                    d.pending = None;
+
+        settings::columns(ui, |ui, secondary| {
+            if secondary {
+                if self.nav.tab == 4 {
+                    settings::card(ui, |ui| {
+                        ui.heading("近期限制与手动检查");
+                        ui.text("记录时间为北京时间").text_sm().muted();
+                        if d.log.is_empty() {
+                            ui.text("暂无记录").muted();
+                        }
+                        for s in &d.log {
+                            ui.text(s).w_fill().text_sm().selectable();
+                        }
+                    });
+                } else if d.pending.is_none() {
+                    d.exchange(ui, busy, &mut action);
                 }
-                if ui.button("复制目录").outline().small().clicked() {
-                    ui.copy_text(db.parent().unwrap().display().to_string());
-                }
-            });
-            ui.text(format!("{}   ·   主文件 {}   ·   图片缓存 {}", db.display(), size(&db), size(&cache)))
+                return;
+            }
+            settings::card(ui, |ui| {
+                ui.row().w_fill().items_center().gap(12).children(|ui| {
+                    ui.heading(if self.nav.tab == 4 {
+                        "运行诊断"
+                    } else {
+                        "本地数据"
+                    });
+                    ui.spacer();
+                    if ui.button("刷新").small().outline().clicked() {
+                        d.loaded = false;
+                        d.pending = None;
+                    }
+                    if ui.button("复制目录").outline().small().clicked() {
+                        ui.copy_text(db.parent().unwrap().display().to_string());
+                    }
+                });
+                ui.text(format!(
+                    "{}   ·   主文件 {}   ·   图片缓存 {}",
+                    db.display(),
+                    size(d.usage.main),
+                    size(d.usage.images)
+                ))
                 .selectable()
                 .w_fill()
                 .text_sm()
                 .muted();
-            if !d.notice.is_empty() {
-                ui.text(&d.notice).w_fill().selectable().text_color(t.accent);
-            }
-            if self.nav.tab == 4 {
-                let account = self
-                    .session
-                    .accounts
-                    .current()
-                    .map(|a| format!("{} · UID {}", a.identity.name, a.identity.uid))
-                    .unwrap_or_else(|| "游客".into());
-                let state = if self.collection.blocked.is_some() { "访问受限，已暂停" } else { "未记录限制" };
-                ui.text(format!("{account}   ·   {state}   ·   最近评论列表刷新 {} ms", self.redraw.refresh_ms)).w_fill();
-                ui.separator();
-                ui.text("当前身份最近采集").font_semibold();
-                if let Some(m) = self.batch.active().map(|i| &i.metrics).or(d.latest.as_ref()) {
-                    ui.text(m.line()).w_fill();
-                    ui.text(m.timings()).muted().w_fill();
-                    ui.text("最近 20 次评论响应 · 相对采集启动时间").font_medium();
-                    if m.recent.is_empty() {
-                        ui.text("尚无响应记录").muted();
+                if !d.notice.is_empty() {
+                    ui.text(&d.notice)
+                        .w_fill()
+                        .selectable()
+                        .text_color(t.accent);
+                }
+                if self.nav.tab == 4 {
+                    let account = self
+                        .session
+                        .accounts
+                        .current()
+                        .map(|a| format!("{} · UID {}", a.identity.name, a.identity.uid))
+                        .unwrap_or_else(|| "游客".into());
+                    let state = if self.collection.blocked.is_some() {
+                        "访问受限，已暂停"
+                    } else {
+                        "未记录限制"
+                    };
+                    ui.text(format!(
+                        "{account}   ·   {state}   ·   最近评论列表刷新 {} ms",
+                        self.redraw.refresh_ms
+                    ))
+                    .w_fill();
+                    ui.separator();
+                    ui.text("当前身份最近采集").font_semibold();
+                    if let Some(m) = self
+                        .batch
+                        .active()
+                        .map(|i| &i.metrics)
+                        .or(d.latest.as_ref())
+                    {
+                        ui.text(m.line()).w_fill();
+                        ui.text(m.timings()).muted().w_fill();
+                        ui.text("最近 20 次评论响应 · 相对采集启动时间")
+                            .font_medium();
+                        if m.recent.is_empty() {
+                            ui.text("尚无响应记录").muted();
+                        }
+                        for s in m.recent.iter().rev() {
+                            ui.text(s).w_fill().text_sm().muted();
+                        }
+                    } else {
+                        ui.text("暂无任务耗时记录").muted();
                     }
-                    for s in m.recent.iter().rev() {
-                        ui.text(s).text_sm().muted();
-                    }
-                } else {
-                    ui.text("暂无任务耗时记录").muted();
+                    return;
                 }
-                ui.separator();
-                ui.text("近期限制与手动检查 · 北京时间").font_semibold();
-                if d.log.is_empty() {
-                    ui.text("暂无记录").muted();
+                let space = &d.usage;
+                ui.text(format!(
+                    "数据库页 {}   ·   空闲页 {}   ·   写入日志 {}",
+                    size(space.pages),
+                    size(space.free),
+                    size(space.wal)
+                ))
+                .text_sm()
+                .w_fill();
+                ui.text(format!(
+                    "备份 {}   ·   CSV 导出 {}   ·   交换文件 {}",
+                    size(space.backups),
+                    size(space.exports),
+                    size(space.exchange)
+                ))
+                .text_sm()
+                .w_fill();
+                ui.progress(1. - space.free as f64 / space.pages.max(1) as f64)
+                    .w_fill();
+                ui.text("进度条表示数据库已用页比例。空闲页可以复用，压缩可回收部分磁盘空间。")
+                    .text_sm()
+                    .muted()
+                    .w_fill();
+                if busy {
+                    ui.text("请等待采集、检查、登录、审核或分析结束后再管理数据。")
+                        .muted();
                 }
-                for s in &d.log {
-                    ui.text(s).text_sm().selectable();
-                }
-                return;
-            }
-            if busy {
-                ui.text("请等待采集、检查、登录、审核或分析结束后再管理数据。").muted();
-            }
-            if let Some(confirm) = &d.pending {
-                let prompt = match confirm {
+                if let Some(confirm) = &d.pending {
+                    let prompt = match confirm {
                     Action::Restore(file, full) => format!(
                         "将用 {file} 替换视频、评论、版本和采集记录。{}清空提及候选，保留本机账号、设置和处理保护，暂停回复模拟。",
                         if *full {
-                            "还将覆盖全部账号的知识、分类、角色和草稿，恢复的资料需要重新授权共享、公开回复和模型使用。"
+                            "还将覆盖全部账号的知识、分类、角色、草稿及兼容的分析报告，恢复的资料需要重新授权共享、公开回复和模型使用。"
                         } else {
-                            "保留本机知识、分类、角色和草稿。"
+                            "保留本机知识、分类、角色、草稿和分析报告。"
                         }
                     ),
                     Action::Remove(video, id) => format!(
-                        "将删除{} {id} 的本地评论及相关版本，清除受影响视频的断点。不会删除站内内容，重新同步可能再次收录。",
+                        "将删除{} {id} 的本地评论、相关版本和所有身份下包含这些样本的整份分析报告，清除受影响视频的断点。不会删除站内内容，重新同步可能再次收录。",
                         if *video { "视频" } else { "UID" }
                     ),
-                    Action::Cache => "将清空图片缓存，查看图片时会重新加载。".into(),
+                    Action::Compact=>"将检查并压缩评论库，期间暂停其他操作。请先自行备份并预留约两倍数据库大小的可用空间。".into(),
+                    Action::Cache(true)=>"仅保留最近下载的 32 MiB 图片，旧图可重新加载。".into(),
+                    Action::Cache(false) => "将清空图片缓存，查看图片时会重新加载。".into(),
                     _ => String::new(),
                 };
-                ui.text(prompt).text_color(t.danger).w_fill();
-                if !matches!(confirm, Action::Cache) {
-                    ui.text("操作前将自动备份。备份失败时将取消操作。").muted();
-                }
-                ui.row().w_fill().gap(12).children(|ui| {
-                    if ui.button("取消").outline().clicked() {
-                        d.pending = None;
+                    ui.text(prompt).text_color(t.danger).w_fill();
+                    if !matches!(confirm, Action::Cache(_) | Action::Compact) {
+                        ui.text("操作前将自动备份。备份失败时将取消操作。").muted();
                     }
-                    if ui.button("确认执行").primary().disabled(busy).clicked() {
-                        action = d.pending.take();
+                    ui.row().w_fill().gap(12).children(|ui| {
+                        if ui.button("取消").outline().clicked() {
+                            d.pending = None;
+                        }
+                        if ui.button("确认执行").primary().disabled(busy).clicked() {
+                            action = d.pending.take();
+                        }
+                    });
+                    return;
+                }
+                ui.row().w_fill().gap(10).children(|ui| {
+                    if ui.button("立即备份").primary().disabled(busy).clicked() {
+                        action = Some(Action::Backup);
+                    }
+                    if ui.button("检查完整性").outline().disabled(busy).clicked() {
+                        action = Some(Action::Check);
+                    }
+                    if ui.button("压缩数据库").outline().disabled(busy).clicked() {
+                        d.pending = Some(Action::Compact);
                     }
                 });
-                return;
-            }
-            ui.row().w_fill().gap(10).children(|ui| {
-                if ui.button("立即备份").primary().disabled(busy).clicked() {
-                    action = Some(Action::Backup);
-                }
-                if ui.button("检查完整性").outline().disabled(busy).clicked() {
-                    action = Some(Action::Check);
-                }
-                if ui.button("清空图片缓存").ghost().disabled(busy).clicked() {
-                    d.pending = Some(Action::Cache);
-                }
-            });
-            ui.text("备份含评论、UID、任务、分类、知识、角色和草稿。默认只恢复评论及采集记录，关联分类需复核。恢复后回复模拟暂停。")
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text("图片缓存").font_medium();
+                    ui.spacer();
+                    if ui
+                        .button("保留最近 32 MiB")
+                        .outline()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        d.pending = Some(Action::Cache(true));
+                    }
+                    if ui.button("清空图片缓存").ghost().disabled(busy).clicked() {
+                        d.pending = Some(Action::Cache(false));
+                    }
+                });
+                ui.text("备份含评论、UID、任务、分类、知识、角色、草稿和分析报告。默认只恢复评论及采集记录，关联分类需复核。恢复后回复模拟暂停。")
                 .text_sm()
                 .muted()
                 .w_fill();
-            if !d.backups.is_empty() {
-                ui.checkbox(&mut d.restore_v2, "同时恢复知识库、分类、角色和草稿（需要兼容的 V2 备份）");
-                ui.row().w_fill().gap(12).items_center().children(|ui| {
-                    ui.select(&mut d.backup, &d.backups).w_fill().aria_label("备份文件");
-                    if ui.button("恢复备份").outline().disabled(busy).clicked() {
-                        d.pending = Some(Action::Restore(d.backup.clone(), d.restore_v2));
-                    }
-                });
-            }
-        });
-        if self.nav.tab == 4 || d.pending.is_some() {
-            return;
-        }
-        ui.column().w_fill().p(20).bg(t.surface).bordered().rounded(12).gap(12).children(|ui| {
-            ui.row().w_fill().items_center().gap(10).children(|ui| {
-                ui.text("数据交换").font_semibold().text_size(17);
-                ui.spacer();
-                if ui.button("导出全库 JSONL").outline().disabled(busy).clicked() {
-                    action = Some(Action::Export);
-                }
-            });
-            ui.text("将本程序导出的 .jsonl 文件放入 Exchange 目录后刷新。包含昵称、UID 和正文，导入时跳过相同视频下已有的评论 ID。")
-                .w_fill()
-                .muted()
-                .text_sm();
-            if !d.files.is_empty() {
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.select(&mut d.file, &d.files).w_fill().aria_label("交换文件");
-                    if ui.button("合并导入").outline().disabled(busy).clicked() {
-                        action = Some(Action::Import(d.file.clone()));
-                    }
-                });
-            }
-            ui.separator();
-            ui.text("清理本地记录").font_semibold().text_size(17);
-            ui.row().w_fill().gap(12).children(|ui| {
-                ui.select(&mut d.video, &[(false, "按用户 UID"), (true, "按视频 BV")]).w(146).aria_label("清理范围");
-                ui.text_input(&mut d.target).placeholder(if d.video { "完整 BV 号" } else { "精确 UID" }).w_fill();
-                if ui.button("删除记录").outline().disabled(busy || d.target.trim().is_empty()).clicked() {
-                    d.pending = Some(Action::Remove(d.video, d.target.trim().to_string()));
+                if !d.backups.is_empty() {
+                    ui.checkbox(
+                        &mut d.restore_v2,
+                        "同时恢复知识库、分类、角色、草稿和报告（旧备份缺少报告表时保留本机报告）",
+                    );
+                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                        ui.select(&mut d.backup, &d.backups)
+                            .w_fill()
+                            .aria_label("备份文件");
+                        if ui.button("恢复备份").outline().disabled(busy).clicked() {
+                            d.pending = Some(Action::Restore(d.backup.clone(), d.restore_v2));
+                        }
+                    });
                 }
             });
         });
         if let Some(action) = action {
             self.data.loaded = false;
             self.data.notice.clear();
+            ui.request_repaint_after(Duration::ZERO);
             match self.data_action(action) {
                 Ok(s) => self.data.notice = s,
                 Err(e) => self.error = e.to_string(),
             }
         }
+    }
+}
+
+impl Data {
+    fn exchange(&mut self, ui: &mut Ui<'_>, busy: bool, action: &mut Option<Action>) {
+        settings::card(ui, |ui| {
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                ui.text("数据交换").font_semibold().text_size(17);
+                ui.spacer();
+                if ui
+                    .button("导出全库 JSONL")
+                    .outline()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    *action = Some(Action::Export);
+                }
+            });
+            ui.text("将本程序导出的 .jsonl 文件放入 Exchange 目录后刷新。包含昵称、UID 和正文，导入时跳过相同视频下已有的评论 ID。")
+                .w_fill()
+                .muted()
+                .text_sm();
+            if !self.files.is_empty() {
+                ui.row().w_fill().gap(12).children(|ui| {
+                    ui.select(&mut self.file, &self.files)
+                        .w_fill()
+                        .aria_label("交换文件");
+                    if ui.button("合并导入").outline().disabled(busy).clicked() {
+                        *action = Some(Action::Import(self.file.clone()));
+                    }
+                });
+            }
+        });
+        settings::card(ui, |ui| {
+            ui.text("清理本地记录").font_semibold().text_size(17);
+            ui.text("按 UID 或 BV 号删除本机评论与相关报告，确认后将先自动备份。")
+                .muted()
+                .text_sm()
+                .w_fill();
+            ui.row().w_fill().gap(10).children(|ui| {
+                ui.select(
+                    &mut self.video,
+                    &[(false, "按用户 UID"), (true, "按视频 BV")],
+                )
+                .w(146)
+                .aria_label("清理范围");
+                ui.text_input(&mut self.target)
+                    .placeholder(if self.video {
+                        "完整 BV 号"
+                    } else {
+                        "精确 UID"
+                    })
+                    .w_fill();
+                if ui
+                    .button("删除记录")
+                    .outline()
+                    .disabled(busy || self.target.trim().is_empty())
+                    .clicked()
+                {
+                    self.pending = Some(Action::Remove(self.video, self.target.trim().to_string()));
+                }
+            });
+        });
     }
 }

@@ -34,23 +34,24 @@ impl Library {
         {
             self.report.open = !self.report.open;
         }
-        if ui
+        if let Some(job) = &self.comments_view.exporting {
+            if ui.button("取消导出").outline().clicked() {
+                job.cancel();
+            }
+        } else if ui
             .button("导出 CSV")
             .icon(Icon::Download)
             .outline()
-            .disabled(self.comments_view.rows.is_empty())
+            .tooltip("按当前筛选导出所有页")
+            .disabled(self.comments_view.sample.is_empty())
             .clicked()
         {
-            let base = if self.comments_view.filters.bv.is_empty() {
-                "全部视频"
-            } else {
-                &self.comments_view.filters.bv
-            };
-            let dir = self.storage.exports();
-            match store::export(&dir, base, &self.comments_view.rows) {
-                Ok(path) => self.comments_view.export = Some(path.display().to_string()),
-                Err(e) => self.error = format!("导出失败：{e}"),
-            }
+            self.comments_view.export = None;
+            self.comments_view.exporting = Some(backend::services::comments::Export::start(
+                &self.db,
+                self.comments_view.scope(),
+                self.storage.exports(),
+            ));
         }
     }
     pub(super) fn filters(&mut self, ui: &mut Ui<'_>) {

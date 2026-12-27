@@ -56,9 +56,13 @@ impl Images {
         }
     }
 
-    pub fn clear(&mut self) -> Result<()> {
+    pub fn clear(&mut self, keep_recent: bool) -> Result<()> {
         ensure!(self.pending.is_empty(), "图片正在加载，请稍后重试");
-        self.loader.clear()?;
+        if keep_recent {
+            self.loader.reduce(32 << 20)?;
+        } else {
+            self.loader.clear()?;
+        }
         self.ready.clear();
         self.preview = None;
         Ok(())

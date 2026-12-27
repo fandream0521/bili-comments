@@ -2,6 +2,7 @@
 pub mod analysis;
 pub mod classification;
 pub mod comments;
+pub mod coverage;
 pub mod knowledge;
 pub mod review;
 pub mod statistics;

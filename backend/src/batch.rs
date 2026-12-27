@@ -37,6 +37,7 @@ pub struct Batch {
     pub single: bool,
     budget: Option<capture::Budget>,
     paused: String,
+    scheduled: bool,
 }
 
 pub fn library_targets(videos: &[Video], bv: &str) -> Vec<Hit> {
@@ -74,6 +75,28 @@ impl Batch {
         uid: Option<String>,
         library: bool,
     ) -> Result<()> {
+        self.start_with(db, selected, profile, uid, library, false)
+    }
+    pub fn scheduled(
+        &mut self,
+        db: &Store,
+        profile: PathBuf,
+        uid: Option<String>,
+        plan: &crate::store::schedule::Schedule,
+    ) -> Result<()> {
+        anyhow::ensure!(db.schedule(uid.as_deref())? == *plan, "定时设置已变化");
+        let selected = db.scheduled_targets(uid.as_deref(), plan)?;
+        self.start_with(db, selected, profile, uid, true, true)
+    }
+    fn start_with(
+        &mut self,
+        db: &Store,
+        selected: Vec<Hit>,
+        profile: PathBuf,
+        uid: Option<String>,
+        library: bool,
+        scheduled: bool,
+    ) -> Result<()> {
         if selected.is_empty() || self.running() {
             return Ok(());
         }
@@ -81,10 +104,15 @@ impl Batch {
             db.blocked()?.is_none(),
             "站点暂时限制访问，请稍后检查访问状态"
         );
-        self.budget = Some(capture::Budget::from(db.policy()?));
+        let mut policy = db.policy()?;
+        if scheduled {
+            policy.full = false;
+        }
+        self.budget = Some(capture::Budget::from(policy));
         db.enqueue(uid.as_deref(), &selected)?;
         self.paused.clear();
         self.library = library;
+        self.scheduled = scheduled;
         self.single = false;
         self.prepare(selected);
         self.launch(db, profile, uid)
@@ -293,6 +321,10 @@ impl Batch {
             }
             self.job = None;
             self.index += 1;
+            if self.scheduled && !finished {
+                self.pause("定时采集失败，请手动核对".into());
+                break;
+            }
             if self.index < self.items.len()
                 && let Some(reason) = self.budget.unwrap().pause()
             {
@@ -389,6 +421,33 @@ mod tests {
                 .len(),
             1
         );
+    }
+    #[test]
+    fn timer_failure_never_launches_another_video() -> Result<()> {
+        let mut db = Store::open(":memory:")?;
+        let mut batch = Batch {
+            scheduled: true,
+            ..Default::default()
+        };
+        let hits = ["BV0000000001", "BV0000000002"].map(|bv| Hit {
+            bv: bv.into(),
+            ..Default::default()
+        });
+        db.enqueue(Some("42"), &hits)?;
+        batch.prepare(hits.to_vec());
+        batch.items[0].attempt = db.begin_attempt(Some("42"), &hits[0])?;
+        batch.items[0].state = State::Running;
+        batch.job = Some(Job::mock(
+            &hits[0].bv,
+            vec![Err(anyhow::anyhow!("登录失败"))],
+        ));
+        batch.poll(&mut db, PathBuf::new(), Some("42".into()))?;
+        assert!(!batch.running());
+        assert_eq!(batch.items[0].state, State::Failed);
+        assert_eq!(batch.items[1].state, State::Stopped);
+        assert_eq!(db.queue(Some("42"))?.len(), 2);
+        assert_eq!(db.history(Some("42"))?.len(), 1);
+        Ok(())
     }
     #[test]
     fn restriction_persists_without_advancing_queue_or_auto_restarting() {

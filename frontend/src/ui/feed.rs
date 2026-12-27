@@ -240,8 +240,7 @@ fn render_threads(
 ) -> Option<usize> {
     let theme = ui.theme();
     let mut picked = None;
-    let from = feed.page * PAGE_SIZE;
-    for group in feed.groups.iter().skip(from).take(PAGE_SIZE) {
+    for group in &feed.groups {
         let count = group.replies.len();
         let requested = if group.main.is_none() {
             count
@@ -366,7 +365,11 @@ fn render_threads(
 }
 impl Library {
     pub(super) fn discussion_controls(&mut self, ui: &mut Ui<'_>) {
-        let (can_open, can_close) = self.comments_view.feed.fold_controls();
+        let (can_open, can_close) = if self.comments_view.discussions > PAGE_SIZE {
+            (true, true)
+        } else {
+            self.comments_view.feed.fold_controls()
+        };
         if ui
             .button("全部展开")
             .icon(Icon::ChevronDown)
@@ -397,15 +400,39 @@ impl Library {
             .w(104)
             .changed()
         {
-            self.comments_view.feed.sort(&self.comments_view.rows);
-            self.comments_view.feed.page = 0;
-            self.comments_view.feed.epoch += 1;
+            self.change_page(0);
         }
     }
     pub(super) fn comments(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         self.filters(ui);
         ui.separator();
+        if self.comments_view.rows.is_empty()
+            && (self.comments_view.query_failed || self.comments_view.pending.is_some())
+        {
+            ui.column()
+                .fill()
+                .items_center()
+                .justify_center()
+                .gap(10)
+                .children(|ui| {
+                    if self.comments_view.query_failed {
+                        ui.text("评论查询未完成").muted();
+                        if ui.button("重试查询").outline().clicked() {
+                            self.change_page(self.comments_view.feed.page);
+                        }
+                    } else {
+                        ui.spinner();
+                        ui.text("正在整理讨论…").muted();
+                        if ui.button("取消查询").small().ghost().clicked() {
+                            self.comments_view.pager.cancel();
+                            self.comments_view.pending = None;
+                            self.comments_view.query_failed = true;
+                        }
+                    }
+                });
+            return;
+        }
         if self.comments_view.rows.is_empty() {
             ui.column()
                 .fill()
@@ -471,7 +498,7 @@ impl Library {
                 self.error = e.to_string();
             }
         }
-        let pages = self.comments_view.feed.groups.len().div_ceil(PAGE_SIZE);
+        let pages = self.comments_view.discussions.div_ceil(PAGE_SIZE);
         ui.separator();
         ui.row()
             .w_fill()
@@ -481,8 +508,7 @@ impl Library {
             .children(|ui| {
                 ui.text(format!(
                     "{} 个讨论  ·  {} 条评论",
-                    self.comments_view.feed.groups.len(),
-                    self.comments_view.rows.len()
+                    self.comments_view.discussions, self.comments_view.total
                 ))
                 .text_sm()
                 .muted();
@@ -496,7 +522,7 @@ impl Library {
                         .disabled(self.comments_view.feed.page == 0)
                         .clicked()
                     {
-                        self.comments_view.feed.page -= 1;
+                        self.change_page(self.comments_view.feed.page - 1);
                     }
                     ui.text(format!("{} / {pages}", self.comments_view.feed.page + 1))
                         .text_sm()
@@ -509,7 +535,7 @@ impl Library {
                         .disabled(self.comments_view.feed.page + 1 >= pages)
                         .clicked()
                     {
-                        self.comments_view.feed.page += 1;
+                        self.change_page(self.comments_view.feed.page + 1);
                     }
                 }
             });

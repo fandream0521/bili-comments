@@ -137,6 +137,12 @@ impl Store {
                         [],
                     )?;
                 }
+                // Older backups have no reports. Keep existing reports in that case.
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM archived.sqlite_schema WHERE type='table' AND name='analysis_reports')",[],|r|r.get::<_,bool>(0))?{
+                    ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM archived.sqlite_schema a JOIN main.sqlite_schema m ON a.name=m.name AND a.sql=m.sql WHERE a.name='analysis_reports' AND a.type='table')",[],|r|r.get::<_,bool>(0))?,"报告表不兼容，请改用仅恢复评论");
+                    tx.execute("DELETE FROM main.analysis_reports",[])?;
+                    tx.execute("INSERT INTO main.analysis_reports SELECT * FROM archived.analysis_reports",[])?;
+                }
                 tx.execute("UPDATE kb_docs SET publish=0,remote=0,auto=0,reader=''", [])?;
                 super::knowledge::rebuild(&tx)?;
                 ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM sentiment_items WHERE state NOT BETWEEN 0 AND 7 UNION ALL SELECT 1 FROM sentiment_overrides WHERE label NOT BETWEEN 0 AND 4)",[],|r|r.get::<_,bool>(0))?,"分类记录无效");
@@ -179,6 +185,19 @@ impl Store {
         );
         let before = self.backup(dir)?;
         let tx = self.0.transaction()?;
+        // Reports can quote any sample. Remove the entire report on a match.
+        if video {
+            tx.execute("DELETE FROM analysis_reports WHERE EXISTS(
+                SELECT 1 FROM json_each(analysis_reports.sources) j WHERE json_extract(j.value,'$.bv')=?1)",[value])?;
+        } else {
+            tx.execute(
+                "DELETE FROM analysis_reports WHERE EXISTS(
+                SELECT 1 FROM json_each(analysis_reports.sources) j
+                WHERE EXISTS (SELECT 1 FROM comments c WHERE c.bv=json_extract(j.value,'$.bv')
+                    AND c.id=json_extract(j.value,'$.id') AND c.uid=?1))",
+                [value],
+            )?;
+        }
         tx.execute(&format!("DELETE FROM reply_drafts WHERE (bv,id) IN (SELECT bv,id FROM comments WHERE {filter})"),[value])?;
         tx.execute(&format!("DELETE FROM reply_attempts WHERE (bv,id) IN (SELECT bv,id FROM comments WHERE {filter})"),[value])?;
         for name in ["sentiment_items", "sentiment_overrides"] {
@@ -287,5 +306,29 @@ impl Store {
         let mut q=self.0.prepare_cached("SELECT stamp||'   ·   '||kind||'   ·   '||note FROM diagnostics ORDER BY id DESC LIMIT 30")?;
         Ok(q.query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+impl Store {
+    pub(crate) fn page_usage(&self) -> Result<(u64, u64)> {
+        let (size,pages,free):(u64,u64,u64)=self.0.query_row(
+            "SELECT page_size,page_count,freelist_count FROM pragma_page_size(),pragma_page_count(),pragma_freelist_count()",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        Ok((pages * size, free * size))
+    }
+    pub(crate) fn compact(
+        path: &Path,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let db = Self(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?);
+        db.interrupt_when(move || stop.load(std::sync::atomic::Ordering::Relaxed));
+        db.integrity()?;
+        db.0.execute_batch("VACUUM")?;
+        db.0.progress_handler(0, None::<fn() -> bool>);
+        db.0.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        db.integrity()
     }
 }

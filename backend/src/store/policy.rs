@@ -88,15 +88,24 @@ impl Store {
 
     // Enqueuing before navigation also covers videos with no saved rows yet.
     pub fn enqueue(&self, account: Option<&str>, videos: &[Hit]) -> Result<()> {
+        self.in_queue_transaction(|| self.insert_queue(account, videos))
+    }
+
+    pub(crate) fn in_queue_transaction<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         let tx = self.0.unchecked_transaction()?;
+        let result = work()?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn insert_queue(&self, account: Option<&str>, videos: &[Hit]) -> Result<()> {
+        let mut insert = self
+            .0
+            .prepare_cached("INSERT OR IGNORE INTO sync_queue(account,bv,title) VALUES(?,?,?)")?;
         for video in videos {
             parse_bv(&video.bv)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO sync_queue(account,bv,title) VALUES(?,?,?)",
-                params![account.unwrap_or_default(), video.bv, video.title],
-            )?;
+            insert.execute(params![account.unwrap_or_default(), video.bv, video.title])?;
         }
-        tx.commit()?;
         Ok(())
     }
     pub fn dequeue(&self, account: Option<&str>, bv: &str) -> Result<()> {
@@ -121,16 +130,40 @@ impl Store {
         .collect::<rusqlite::Result<_>>()?)
     }
     pub fn snapshot(&self, bv: &str, account: Option<&str>, full: bool) -> Result<Snapshot> {
+        let mut s = self.resume_state(bv, account, full)?;
         let mut q = self
             .0
             .prepare_cached("SELECT id FROM comments WHERE bv=?")?;
-        let existing = q
+        s.existing = q
             .query_map([bv], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut s = Snapshot {
-            existing,
-            ..Default::default()
-        };
+        Ok(s)
+    }
+    pub(crate) fn capture_snapshot(
+        &self,
+        bv: &str,
+        account: Option<&str>,
+        full: bool,
+    ) -> Result<(Snapshot, Option<std::path::PathBuf>)> {
+        match self.database_path() {
+            Some(path) => Ok((self.resume_state(bv, account, full)?, Some(path))),
+            None => Ok((self.snapshot(bv, account, full)?, None)),
+        }
+    }
+    pub(crate) fn known_on_page(&self, bv: &str, ids: &[&str]) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut q = self.0.prepare_cached(
+            "SELECT id FROM comments WHERE bv=?1 AND id IN (SELECT value FROM json_each(?2))",
+        )?;
+        Ok(
+            q.query_map(params![bv, serde_json::to_string(ids)?], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
+        )
+    }
+    fn resume_state(&self, bv: &str, account: Option<&str>, full: bool) -> Result<Snapshot> {
+        let mut s = Snapshot::default();
         if let Some(uid) = account {
             let key = [uid, bv];
             let state: Option<i64> = self

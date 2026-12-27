@@ -80,3 +80,120 @@ fn options(dir: &Path, extension: &str) -> Result<Vec<String>> {
     names.sort_unstable_by(|a, b| b.cmp(a));
     Ok(names)
 }
+
+use super::tasks::Task;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Default)]
+pub struct Usage {
+    pub main: u64,
+    pub wal: u64,
+    pub pages: u64,
+    pub free: u64,
+    pub images: u64,
+    pub backups: u64,
+    pub exports: u64,
+    pub exchange: u64,
+}
+pub struct Compaction {
+    stop: Arc<AtomicBool>,
+    task: Task<()>,
+}
+impl Compaction {
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+    pub fn poll(&self) -> Option<Result<()>> {
+        self.task.poll()
+    }
+}
+impl Drop for Compaction {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+fn bytes(path: impl AsRef<Path>) -> Result<u64> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+fn folder(path: PathBuf) -> Result<u64> {
+    let mut size = 0;
+    if path.try_exists()? {
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                size += entry.metadata()?.len();
+            }
+        }
+    }
+    Ok(size)
+}
+impl Storage {
+    pub fn usage(&self, db: &Store) -> Result<Usage> {
+        let (pages, free) = db.page_usage()?;
+        Ok(Usage {
+            main: bytes(self.database())?,
+            wal: bytes(self.database().with_extension("db-wal"))?,
+            pages,
+            free,
+            images: bytes(self.images())?,
+            backups: folder(self.backups())?,
+            exports: folder(self.exports())?,
+            exchange: folder(self.exchange())?,
+        })
+    }
+    pub fn compact(&self) -> Compaction {
+        let path = self.database();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let task = Task::run(move || Store::compact(&path, flag));
+        Compaction { task, stop }
+    }
+}
+#[test]
+fn compaction_keeps_documents_and_reports_reclaimed_pages() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "bili-space-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let storage = Storage::under(&dir);
+    let db = storage.open()?;
+    let conn = rusqlite::Connection::open(storage.database())?;
+    conn.execute_batch("INSERT INTO videos VALUES('BV0000000001','测试',1,0);
+        INSERT INTO comments VALUES('BV0000000001','1','42','作者','保留正文','','','',0);
+        CREATE TABLE sample(data BLOB); INSERT INTO sample VALUES(zeroblob(2000000)); DROP TABLE sample;")?;
+    drop(conn);
+    std::fs::create_dir(storage.exports())?;
+    std::fs::write(storage.exports().join("test.csv"), "sample")?;
+    let before = storage.usage(&db)?;
+    assert!(before.free > 1000000);
+    assert_eq!(before.exports, 6);
+    let job = storage.compact();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(r) = job.poll() {
+            r?;
+            break;
+        }
+        ensure!(start.elapsed().as_secs() < 30, "压缩超时");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let after = storage.usage(&db)?;
+    assert!(after.pages < before.pages);
+    assert_eq!(after.free, 0);
+    assert_eq!(after.exports, 6);
+    assert_eq!(db.list("", "42", "")?[0].item.body, "保留正文");
+    db.integrity()?;
+    drop(db);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

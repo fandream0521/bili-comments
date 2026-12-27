@@ -1,14 +1,24 @@
 use super::*;
+mod throughput;
 use backend::{search::Hit, store::tasks::Record};
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Tasks {
     pub dirty: bool,
-    tab: u8,
+    pub(super) tab: u8,
+    overview: throughput::Overview,
     history: Vec<Record>,
     count: usize,
     page: usize,
+}
+
+impl Tasks {
+    pub(super) fn open_history(&mut self) {
+        self.tab = 3;
+        self.page = 0;
+        self.dirty = true;
+    }
 }
 
 #[derive(PartialEq, Debug)]
@@ -73,7 +83,6 @@ fn row(
                 }
             }
         });
-    ui.separator();
     action
 }
 impl Library {
@@ -81,6 +90,7 @@ impl Library {
         if let Err(e) = self.batch.stop(&self.db) {
             self.error = e.to_string();
         }
+        self.pause_schedule("已手动停止采集");
         self.status = self.batch.summary();
         self.tasks.dirty = true;
         self.redraw.refresh_due = true;
@@ -186,6 +196,7 @@ impl Library {
                     (2, "失败"),
                     (3, "采集历史"),
                     (4, "采集质量"),
+                    (5, "采集统计"),
                 ],
             )
             .line();
@@ -193,12 +204,26 @@ impl Library {
                 self.tasks.page = 0;
                 self.tasks.dirty = true;
             }
+            if self.tasks.tab == 5 {
+                let active = self.batch.active().map_or(0, |i| i.attempt);
+                self.tasks.overview.show(
+                    ui,
+                    &self.db,
+                    uid,
+                    active,
+                    std::mem::take(&mut self.tasks.dirty),
+                );
+                return;
+            }
             if self.tasks.dirty {
                 self.tasks.dirty = false;
                 if self.tasks.tab == 4 {
                     match self.db.quality(uid) {
-                        Ok(q) => self.ledger.quality = q,
-                        Err(e) => self.error = e.to_string(),
+                        Ok(q) => self.ledger.quality.replace(q),
+                        Err(e) => {
+                            self.ledger.quality = Default::default();
+                            self.error = e.to_string();
+                        }
                     }
                 } else {
                     let active = self.batch.active().map_or(0, |i| i.attempt);
@@ -219,7 +244,17 @@ impl Library {
                 }
             }
             if self.tasks.tab == 4 {
-                self.quality_panel(ui);
+                if self.quality_panel(ui, can_start && self.collection.checking.is_none()) {
+                    self.tasks.dirty = true;
+                    match self.queue_quality_selection() {
+                        Ok(()) => {
+                            self.tasks.tab = 0;
+                            self.tasks.page = 0;
+                            self.error.clear();
+                        }
+                        Err(e) => self.error = e.to_string(),
+                    }
+                }
                 return;
             }
             if self.tasks.tab == 0 && !busy && n > 0 {
@@ -232,6 +267,21 @@ impl Library {
                                 .selected
                                 .extend(self.collection.queued.iter().map(|h| h.bv.clone()));
                         }
+                    }
+                    // Queue history has the latest result for each queued video across all pages.
+                    let failures = self.tasks.history.iter().filter(|r| r.retryable());
+                    let failed = failures.clone().count();
+                    if ui
+                        .button(format!("只选失败项（{failed}）"))
+                        .small()
+                        .outline()
+                        .tooltip(
+                            "跨页选择最近一次失败的视频，跳过身份核验问题。点击继续所选才会启动。",
+                        )
+                        .disabled(failed == 0)
+                        .clicked()
+                    {
+                        self.ledger.selected = failures.map(|r| r.bv.clone()).collect();
                     }
                     let count = self.ledger.selected.len();
                     ui.text(format!("已选 {count} 项")).muted();
@@ -340,6 +390,7 @@ impl Library {
                                     }) {
                                         action = Some(a);
                                     }
+                                    ui.separator();
                                 }
                             } else {
                                 for r in records {
@@ -365,6 +416,7 @@ impl Library {
                                     }) {
                                         action = Some(a);
                                     }
+                                    ui.separator();
                                 }
                             }
                         });
@@ -404,6 +456,7 @@ impl Library {
             return;
         }
         if remove_selected {
+            self.tasks.dirty = true;
             for bv in std::mem::take(&mut self.ledger.selected) {
                 match self.db.dequeue(uid, &bv) {
                     Ok(()) => self.collection.queued.retain(|h| h.bv != bv),

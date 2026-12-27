@@ -1,9 +1,10 @@
 use super::*;
-use store::audit::{Quality, Revision};
+use store::audit::Revision;
+mod coverage;
 #[derive(Default)]
 pub(super) struct Ledger {
     pub selected: std::collections::HashSet<String>,
-    pub quality: Vec<Quality>,
+    pub quality: coverage::Panel,
     pub detail: Option<(String, String, i64)>,
     pub page: usize,
 }
@@ -122,80 +123,6 @@ impl Library {
             self.nav.link = Some(Link::Evidence(bv, id, row.item.root));
         }
         Ok(())
-    }
-    pub(super) fn quality_panel(&mut self, ui: &mut Ui<'_>) {
-        let t = ui.theme();
-        ui.text("收录比按本地保留条数与站点最近统计计算，可能超过 100%。核对状态按当前身份显示。")
-            .muted()
-            .text_sm()
-            .w_fill();
-        ui.column()
-            .fill()
-            .p(14)
-            .bg(t.surface)
-            .bordered()
-            .rounded(12)
-            .children(|ui| {
-                if self.ledger.quality.is_empty() {
-                    ui.text("尚无已收录视频").muted();
-                }
-                ui.scroll().fill().scrollbar_gutter().children(|ui| {
-                    for q in &self.ledger.quality {
-                        ui.key(&q.bv, |ui| {
-                            ui.row()
-                                .w_fill()
-                                .py(10)
-                                .gap(16)
-                                .items_center()
-                                .children(|ui| {
-                                    let state =
-                                        if self.batch.active().is_some_and(|i| i.hit.bv == q.bv) {
-                                            "进行中"
-                                        } else {
-                                            &q.state
-                                        };
-                                    ui.text(state).w(84).font_semibold().text_color(
-                                        if state == "已核对" {
-                                            t.accent
-                                        } else {
-                                            t.foreground
-                                        },
-                                    );
-                                    ui.column().w_fill().gap(6).children(|ui| {
-                                        video_link(ui, &q.title, &q.bv, 15);
-                                        ui.text(&q.detail)
-                                            .text_sm()
-                                            .muted()
-                                            .truncate()
-                                            .tooltip(&q.detail)
-                                            .w_fill();
-                                    });
-                                    ui.column().w(194).gap(5).children(|ui| {
-                                        if let Some(total) = q.total.filter(|n| *n > 0) {
-                                            let pct = q.saved as f64 * 100. / total as f64;
-                                            ui.text(format!("{} / {total}  ·  {pct:.1}%", q.saved))
-                                                .font_medium();
-                                            ui.text(if total >= q.saved {
-                                                format!("差额 {} 条", total - q.saved)
-                                            } else {
-                                                "含历史记录".into()
-                                            })
-                                            .muted()
-                                            .text_sm();
-                                        } else {
-                                            ui.text(format!("本地 {} 条 · 收录比 —", q.saved))
-                                                .muted();
-                                        }
-                                    });
-                                    if ui.button("查看评论").small().outline().clicked() {
-                                        self.nav.link = Some(Link::Comments(q.bv.clone(), 0));
-                                    }
-                                });
-                            ui.separator();
-                        });
-                    }
-                });
-            });
     }
 }
 fn revision(ui: &mut Ui<'_>, r: &Revision, images: &mut images::Images) -> bool {

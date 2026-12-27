@@ -2,7 +2,10 @@ use super::*;
 use backend::store::User;
 use cpui::CursorIcon;
 
-const PAGE: usize = 30;
+use backend::services::{
+    tasks::Task,
+    users::{PAGE, UserPage},
+};
 
 use backend::services::users::{self, Field, Field::*};
 const METRICS: [(Field, &str); 6] = [
@@ -46,7 +49,7 @@ pub(super) struct View {
     ascending: bool,
     page: usize,
     position: Position,
-    profile: Option<(String, String, u8, usize, String, Position, bool)>,
+    profile: Option<ProfileView>,
 }
 #[derive(Default)]
 pub(super) struct Directory {
@@ -57,8 +60,10 @@ pub(super) struct Directory {
     advanced: bool,
     position: Position,
     pub dirty: bool,
-    users: Vec<User>,
-    matches: Vec<usize>,
+    result: UserPage,
+    jump: String,
+    pager: users::Pager,
+    pending: Option<Task<UserPage>>,
     search: String,
     multi: bool,
     field: Field,
@@ -81,23 +86,13 @@ impl Directory {
             ascending: self.ascending,
             page: self.page,
             position: self.position.clone(),
-            profile: self.profile.as_ref().map(|p| {
-                (
-                    p.user.uid.clone(),
-                    p.bv.clone(),
-                    p.order,
-                    p.page,
-                    p.search.clone(),
-                    p.position.clone(),
-                    p.insight,
-                )
-            }),
+            profile: self.profile.as_ref().map(|p| p.view.clone()),
         }
     }
     pub fn resume(&mut self) {
         self.position.resume();
         if let Some(p) = &mut self.profile {
-            p.position.resume();
+            p.view.position.resume();
         }
     }
     pub fn in_profile(&self) -> bool {
@@ -105,10 +100,14 @@ impl Directory {
     }
     pub fn close_profile(&mut self) {
         self.profile = None;
+        self.dirty = true;
         self.position.resume();
     }
-    pub fn restore(&mut self, v: View, db: &Store) -> anyhow::Result<()> {
-        self.profile = None;
+    pub fn restore(&mut self, v: View) {
+        self.suspend();
+        self.error.clear();
+        self.jump.clear();
+        self.profile = v.profile.map(Profile::new);
         self.bv = v.bv;
         self.days = v.days;
         self.kind = v.kind;
@@ -121,21 +120,6 @@ impl Directory {
         self.page = v.page;
         self.position = v.position;
         self.dirty = true;
-        if let Some((uid, bv, order, page, search, position, insight)) = v.profile {
-            self.reload(db)?;
-            self.dirty = false;
-            if let Some(user) = self.users.iter().find(|u| u.uid == uid) {
-                let mut p = Profile::scoped(db, user, self.days, bv)?;
-                p.order = order;
-                p.page = page;
-                p.search = search;
-                p.position = position;
-                p.insight = insight;
-                p.filter();
-                self.profile = Some(p);
-            }
-        }
-        Ok(())
     }
     pub fn scope(&mut self, bv: String, days: u16, kind: u8) {
         *self = Self {
@@ -151,42 +135,50 @@ impl Directory {
             self.kind = 0;
         }
     }
-    pub fn author(&mut self, db: &Store, uid: &str, bv: String, days: u16) -> anyhow::Result<()> {
+    pub fn author(&mut self, uid: &str, bv: String, days: u16) {
         self.scope(bv, days, 0);
-        self.reload(db)?;
-        self.dirty = false;
-        let user = self
-            .users
-            .iter()
-            .find(|u| u.uid == uid)
-            .ok_or_else(|| anyhow::anyhow!("当前范围没有此用户的发言"))?;
-        self.profile = Some(Profile::scoped(db, user, days, self.bv.clone())?);
-        Ok(())
+        self.open_profile(uid);
     }
-    fn filter(&mut self) {
-        self.matches = users::Filter {
-            term: &self.search,
-            multi: self.multi,
-            kind: self.kind,
-            limits: self.limits.bounds(),
+    pub fn suspend(&mut self) {
+        if let Some(p) = &mut self.profile {
+            self.dirty |= p.pending.is_some();
+            p.suspend();
         }
-        .matching(&self.users);
-        self.page = self.page.min(self.matches.len().saturating_sub(1) / PAGE);
-    }
-    fn sort(&mut self) {
-        users::sort(&mut self.users, self.field, self.ascending);
-        self.filter();
+        if self.pending.take().is_some() {
+            self.pager.cancel();
+            self.dirty = true;
+        }
     }
     fn reload(&mut self, db: &Store) -> anyhow::Result<()> {
-        let (from, to) = stats::period(self.days);
-        self.users = db.users_in(&self.bv, &from, &to)?;
-        self.sort();
+        self.error.clear();
+        self.dirty = false;
         if let Some(p) = &mut self.profile {
-            if let Some(user) = self.users.iter().find(|u| u.uid == p.user.uid) {
-                p.reload(db, user)?;
-            } else {
-                self.profile = None;
-            }
+            p.request(db);
+            return Ok(());
+        }
+        let (from, to) = stats::period(self.days);
+        self.pending = Some(self.pager.request(
+            db,
+            users::FilterPage {
+                bv: self.bv.clone(),
+                from,
+                to,
+                term: self.search.clone(),
+                multi: self.multi,
+                kind: self.kind,
+                limits: self.limits.bounds(),
+                field: self.field,
+                ascending: self.ascending,
+                page: self.page,
+            },
+        ));
+        self.poll()
+    }
+    fn poll(&mut self) -> anyhow::Result<()> {
+        if let Some(r) = self.pending.as_ref().and_then(Task::poll) {
+            self.pending = None;
+            self.result = r?;
+            self.page = self.result.page;
         }
         Ok(())
     }
@@ -197,14 +189,21 @@ impl Directory {
         db: &Store,
         images: &mut images::Images,
         videos: &[Video],
+        storage: &Storage,
         link: &mut Option<Link>,
     ) {
-        if self.dirty {
-            self.dirty = false;
-            self.error.clear();
-            if let Err(e) = self.reload(db) {
-                self.error = e.to_string();
-            }
+        if let Err(e) = if self.dirty {
+            self.reload(db)
+        } else {
+            self.poll()
+        } {
+            self.error = e.to_string();
+        }
+        if self.pending.is_some() {
+            ui.request_repaint_after(Duration::from_millis(35));
+        }
+        if let Some(p) = &mut self.profile {
+            p.poll();
         }
         let t = ui.theme();
         let mut back = false;
@@ -220,8 +219,7 @@ impl Directory {
                     ui.heading("用户列表");
                     ui.text(format!(
                         "已筛选 {} / {} 人",
-                        self.matches.len(),
-                        self.users.len()
+                        self.result.matched, self.result.total
                     ))
                     .font_semibold()
                     .text_color(t.accent);
@@ -257,8 +255,8 @@ impl Directory {
                         .icon(Icon::ArrowLeft)
                         .outline()
                         .clicked();
-                    if let Some(p) = &self.profile {
-                        let u = &p.user;
+                    if let Some(h) = self.profile.as_ref().and_then(|p| p.history.as_ref()) {
+                        let u = &h.summary.user;
                         feed::avatar(ui, &u.uid, &u.name, 44);
                         ui.column().w_fill().gap(4).children(|ui| {
                             ui.text(&u.name)
@@ -274,15 +272,11 @@ impl Directory {
                         });
                         ui.column().gap(5).children(|ui| {
                             ui.text(format!(
-                                "{} 个视频   ·   {} 条评论   ·   {} 条回复   ·   {} 获赞",
-                                p.history.videos.len(),
-                                p.history.rows.len(),
-                                p.history
-                                    .rows
-                                    .iter()
-                                    .filter(|r| !r.item.root.is_empty())
-                                    .count(),
-                                p.history.rows.iter().map(|r| r.item.likes).sum::<i64>()
+                                "{} 个视频   ·   共 {} 条   ·   其中回复 {} 条   ·   {} 获赞",
+                                h.summary.videos.len(),
+                                u.total,
+                                u.replies(),
+                                u.likes
                             ))
                             .font_semibold();
                             let period = if self.days == 0 {
@@ -316,8 +310,8 @@ impl Directory {
             return;
         }
         if let Some(profile) = &mut self.profile {
-            ui.key(profile.user.uid.clone(), |ui| {
-                profile.show(ui, db, images, link)
+            ui.key(profile.view.uid.clone(), |ui| {
+                profile.show(ui, db, images, storage, link)
             });
         } else {
             ui.column().fill().px(18).pb(14).children(|ui| {
@@ -355,15 +349,15 @@ impl Directory {
             };
             self.field = field;
             self.page = 0;
-            self.sort();
+            self.dirty = true;
         }
     }
 
     fn table(&mut self, ui: &mut Ui<'_>, link: &mut Option<Link>) {
         let t = ui.theme();
         let width = (ui.window_size().0 * 0.095).clamp(86., 142.);
-        let cross = self.users.iter().filter(|u| u.videos > 1).count();
-        let once = self.users.iter().filter(|u| u.total == 1).count();
+        let cross = self.result.cross;
+        let once = self.result.once;
         ui.row()
             .w_fill()
             .items_center()
@@ -371,9 +365,9 @@ impl Directory {
             .pb(10)
             .children(|ui| {
                 for (i, label, n) in [
-                    (0, "全部用户", self.users.len()),
+                    (0, "全部用户", self.result.total),
                     (1, "跨视频", cross),
-                    (2, "多次发言", self.users.len() - once),
+                    (2, "多次发言", self.result.total - once),
                     (3, "仅发言一次", once),
                 ] {
                     let b = ui.button(format!("{label}  {n}")).tooltip(
@@ -389,7 +383,7 @@ impl Directory {
                         self.kind = i;
                         self.multi = i == 1;
                         self.page = 0;
-                        self.filter();
+                        self.dirty = true;
                     }
                 }
                 ui.spacer();
@@ -427,7 +421,7 @@ impl Directory {
                 }
                 if typed {
                     self.page = 0;
-                    self.filter();
+                    self.dirty = true;
                 }
                 ui.text("视频数按同期全库计算").muted().text_sm();
             });
@@ -457,7 +451,7 @@ impl Directory {
                     }
                     if changed {
                         self.page = 0;
-                        self.filter();
+                        self.dirty = true;
                     }
                 });
             if self.limits.bounds().is_none() {
@@ -485,7 +479,19 @@ impl Directory {
                 }
                 ui.column().w(26).children(|_| {});
             });
-        if self.matches.is_empty() {
+        if self.dirty || self.pending.is_some() {
+            ui.request_repaint_after(Duration::from_millis(35));
+            ui.row().p(16).gap(12).items_center().children(|ui| {
+                ui.text("正在汇总用户…").muted();
+                if ui.button("取消").small().outline().clicked() {
+                    self.suspend();
+                    self.dirty = false;
+                    self.error = "已取消查询".into();
+                }
+            });
+            return;
+        }
+        if self.result.matched == 0 {
             ui.column()
                 .fill()
                 .justify_center()
@@ -493,12 +499,12 @@ impl Directory {
                 .gap(12)
                 .children(|ui| {
                     ui.icon(Icon::User).size(34).text_color(t.accent);
-                    ui.heading(if self.users.is_empty() {
+                    ui.heading(if self.result.total == 0 {
                         "还没有用户"
                     } else {
                         "没有匹配的用户"
                     });
-                    ui.text(if self.users.is_empty() {
+                    ui.text(if self.result.total == 0 {
                         "采集视频评论后，用户会出现在这里"
                     } else {
                         "请更换关键词或重置筛选"
@@ -525,8 +531,7 @@ impl Directory {
                     .fill()
                     .scrollbar_gutter()
                     .children_with_response(|ui| {
-                        for &idx in self.matches.iter().skip(self.page * PAGE).take(PAGE) {
-                            let user = &self.users[idx];
+                        for (idx, user) in self.result.rows.iter().enumerate() {
                             if ui.key(&user.uid, |ui| user_row(ui, user, width)) {
                                 selected = Some(idx);
                             }
@@ -536,16 +541,32 @@ impl Directory {
                 self.position.track(ui, &area);
             },
         );
-        pager(ui, &mut self.page, self.matches.len(), "位用户");
+        let previous = self.page;
+        pager(
+            ui,
+            &mut self.page,
+            self.result.matched,
+            "位用户",
+            &mut self.jump,
+        );
+        if previous != self.page {
+            self.dirty = true;
+            ui.request_repaint_after(Duration::ZERO);
+        }
         if let Some(i) = selected {
-            *link = Some(Link::Profile(self.users[i].uid.clone()));
+            *link = Some(Link::Profile(self.result.rows[i].uid.clone()));
         }
     }
-    pub fn open_profile(&mut self, db: &Store, uid: &str) -> anyhow::Result<()> {
-        if let Some(user) = self.users.iter().find(|u| u.uid == uid) {
-            self.profile = Some(Profile::scoped(db, user, self.days, self.bv.clone())?);
-        }
-        Ok(())
+    pub fn open_profile(&mut self, uid: &str) {
+        self.suspend();
+        self.error.clear();
+        self.dirty = true;
+        self.profile = Some(Profile::new(ProfileView {
+            uid: uid.to_owned(),
+            days: self.days,
+            bv: self.bv.clone(),
+            ..Default::default()
+        }));
     }
 }
 
@@ -614,7 +635,7 @@ fn user_row(ui: &mut Ui<'_>, u: &User, width: f32) -> bool {
     hit.clicked()
 }
 
-fn pager(ui: &mut Ui<'_>, page: &mut usize, count: usize, unit: &str) {
+fn pager(ui: &mut Ui<'_>, page: &mut usize, count: usize, unit: &str, jump: &mut String) {
     let pages = count.div_ceil(PAGE);
     ui.separator();
     ui.row()
@@ -625,6 +646,24 @@ fn pager(ui: &mut Ui<'_>, page: &mut usize, count: usize, unit: &str) {
         .children(|ui| {
             ui.text(format!("共 {count} {unit}")).text_sm().muted();
             ui.spacer();
+            if pages > 2 {
+                ui.text_input(jump)
+                    .w(64)
+                    .aria_label("跳转页码")
+                    .placeholder("页码");
+                let target = target_page(jump, pages);
+                if ui
+                    .button("跳转")
+                    .outline()
+                    .small()
+                    .disabled(target.is_none())
+                    .clicked()
+                    && let Some(n) = target
+                {
+                    *page = n;
+                    jump.clear();
+                }
+            }
             if pages > 1 {
                 if ui
                     .button("上一页")
@@ -651,54 +690,108 @@ fn pager(ui: &mut Ui<'_>, page: &mut usize, count: usize, unit: &str) {
         });
 }
 
-use backend::services::users::history::History;
-struct Profile {
-    insight: bool,
-    history: History,
+fn target_page(text: &str, pages: usize) -> Option<usize> {
+    text.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|p| (1..=pages).contains(p))
+        .map(|p| p - 1)
+}
+
+use backend::services::{
+    comments::Export,
+    users::history::{self, History},
+};
+#[derive(Default, Clone)]
+struct ProfileView {
+    uid: String,
     days: u16,
-    search: String,
-    position: Position,
-    user: User,
     bv: String,
     order: u8,
     page: usize,
+    search: String,
+    position: Position,
+    insight: bool,
+    video_search: String,
+    video_page: usize,
+}
+#[derive(Default)]
+struct Profile {
+    view: ProfileView,
+    history: Option<History>,
+    pager: history::Pager,
+    pending: Option<Task<History>>,
+    scope: history::Scope,
+    error: String,
+    jump: String,
+    video_matches: Vec<usize>,
+    export: Option<Export>,
+    notice: String,
     quote: Option<(usize, anyhow::Result<Option<Row>>)>,
 }
-
 impl Profile {
-    #[cfg(test)]
-    fn new(db: &Store, user: &User) -> anyhow::Result<Self> {
-        Self::scoped(db, user, 0, String::new())
+    fn new(view: ProfileView) -> Self {
+        Self {
+            view,
+            ..Default::default()
+        }
     }
-    fn scoped(db: &Store, user: &User, days: u16, bv: String) -> anyhow::Result<Self> {
-        let mut profile = Self {
-            user: user.clone(),
-            insight: false,
-            history: History::default(),
-            bv,
-            days,
-            search: String::new(),
-            position: Default::default(),
-            order: 0,
-            page: 0,
-            quote: None,
+    fn suspend(&mut self) {
+        if self.pending.take().is_some() {
+            self.pager.cancel();
+            self.error = "已取消查询".into();
+        }
+        if let Some(job) = self.export.take() {
+            job.cancel();
+            self.notice = "已请求取消导出".into();
+        }
+    }
+    fn request(&mut self, db: &Store) {
+        let v = &self.view;
+        let (from, to) = stats::period(v.days);
+        self.scope = history::Scope {
+            author: history::Author {
+                uid: v.uid.clone(),
+                from,
+                to,
+            },
+            bv: v.bv.clone(),
+            term: v.search.clone(),
+            order: v.order,
         };
-        profile.reload(db, user)?;
-        Ok(profile)
-    }
-    fn reload(&mut self, db: &Store, user: &User) -> anyhow::Result<()> {
-        let (from, to) = stats::period(self.days);
-        self.history = History::load(db, &user.uid, &from, &to)?;
-        self.user = user.clone();
-        self.filter();
-        Ok(())
-    }
-    fn filter(&mut self) {
+        self.error.clear();
         self.quote = None;
-        self.history.filter(&self.search, &self.bv, self.order);
-        self.page = self
-            .page
-            .min(self.history.visible.len().saturating_sub(1) / PAGE);
+        self.pending = Some(
+            self.pager
+                .request(db, self.scope.clone(), v.page, v.insight),
+        );
+        self.poll();
+    }
+    fn poll(&mut self) {
+        if let Some(r) = self.pending.as_ref().and_then(Task::poll) {
+            self.pending = None;
+            match r {
+                Ok(h) => {
+                    let changed = self
+                        .history
+                        .as_ref()
+                        .is_none_or(|prev| !std::sync::Arc::ptr_eq(&h.summary, &prev.summary));
+                    self.view.page = h.page;
+                    self.history = Some(h);
+                    if changed {
+                        self.filter_videos();
+                    }
+                }
+                Err(e) => self.error = e.to_string(),
+            }
+        }
+        if let Some(r) = self.export.as_ref().and_then(Export::poll) {
+            self.export = None;
+            self.notice = match r {
+                Ok(path) => path.display().to_string(),
+                Err(e) => e.to_string(),
+            };
+        }
     }
 }
 mod profile;

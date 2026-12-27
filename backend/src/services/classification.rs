@@ -94,7 +94,7 @@ impl Run {
             rows.clone(),
             r.url.clone(),
             r.model.clone(),
-            a.key.to_owned(),
+            a.secret()?,
         );
         let task = Task::run(move || classify(&scope, &items, url, model, key));
         run.pending = Some((rows, task));

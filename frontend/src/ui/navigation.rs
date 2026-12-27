@@ -83,11 +83,7 @@ impl Library {
             offset: self.comments_view.comment_position.clone(),
             detail: self.comments_view.show_detail,
             report: self.report.open,
-            selected: self
-                .comments_view
-                .selected
-                .and_then(|i| self.comments_view.rows.get(i))
-                .map(|r| (r.bv.clone(), r.item.id.clone())),
+            selected: self.comments_view.selected_key(),
             users: self.users.view(),
             stats: self.stats.view(),
             trends: self.trends.view(),
@@ -101,6 +97,9 @@ impl Library {
         if screen == Search && self.nav.screen != Search {
             self.discover.enter(false);
         }
+        if screen != Users {
+            self.users.suspend();
+        }
         if screen == Users {
             self.users.resume();
         }
@@ -109,6 +108,9 @@ impl Library {
         }
         if screen == Tasks {
             self.tasks.dirty = true;
+        }
+        if screen == Settings {
+            self.session.recent = Default::default();
         }
         if screen == Replies || screen == Settings {
             self.replies.dirty = true;
@@ -137,17 +139,10 @@ impl Library {
         self.comments_view.comment_position = v.offset;
         self.comments_view.show_detail = v.detail;
         self.report.open = v.report;
-        self.refresh()?;
-        self.comments_view.selected = v.selected.and_then(|(bv, id)| {
-            self.comments_view
-                .rows
-                .iter()
-                .position(|r| r.bv == bv && r.item.id == id)
-        });
-        self.update_parent()?;
+        self.request_comments(v.selected, true)?;
         self.stats.restore(v.stats);
         self.trends.restore(v.trends);
-        self.users.restore(v.users, &self.db)?;
+        self.users.restore(v.users);
         self.switch_screen(v.screen);
         self.ledger.detail = v.ledger;
         self.ledger.page = v.ledger_page;
@@ -169,14 +164,14 @@ impl Library {
                 self.kb.attach(&self.db, &owner, &bv, &id)?;
                 self.switch_screen(Knowledge);
             }
-            Link::Profile(uid) => self.users.open_profile(&self.db, &uid)?,
+            Link::Profile(uid) => self.users.open_profile(&uid),
             Link::Tasks => self.switch_screen(Tasks),
             Link::People(bv, days, kind) => {
                 self.users.scope(bv, days, kind);
                 self.switch_screen(Users);
             }
             Link::Author(uid, bv, days) => {
-                self.users.author(&self.db, &uid, bv, days)?;
+                self.users.author(&uid, bv, days);
                 self.switch_screen(Users);
             }
             Link::Stats(bv, days) => {
@@ -218,16 +213,16 @@ impl Library {
                 self.comments_view.show_detail = false;
                 self.report.open = false;
                 self.status.clear();
-                self.apply();
+                self.comments_view.comment_position = Position::default();
+                self.comments_view.feed.reset();
                 if !id.is_empty() {
                     self.comments_view.feed.folds.all(true);
-                    if let Some(id) = focus {
-                        self.comments_view.selected =
-                            self.comments_view.rows.iter().position(|r| r.item.id == id);
-                        self.update_parent()?;
-                        self.comments_view.show_detail = self.comments_view.selected.is_some();
-                    }
                 }
+                self.comments_view.show_detail = focus.is_some();
+                self.request_comments(
+                    focus.map(|id| (self.comments_view.filters.bv.clone(), id)),
+                    true,
+                )?;
                 self.switch_screen(Comments);
             }
         }
@@ -340,3 +335,6 @@ impl Library {
         }
     }
 }
+
+#[cfg(test)]
+mod paging_tests;

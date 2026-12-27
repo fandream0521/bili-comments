@@ -1,90 +1,115 @@
+//! All activity for one local author. Pages and chart examples share one ordered selection.
+use super::{PAGE, Task, Worker};
 use crate::{
-    domain::Row,
-    store::{Store, stats::Targets},
+    domain::{Row, User},
+    store::Store,
 };
-use anyhow::Result;
-use std::collections::HashMap;
+use std::sync::Arc;
+
 pub struct Source {
     pub bv: String,
     pub title: String,
     pub count: usize,
 }
-
-#[derive(Default)]
-pub struct History {
-    pub rows: Vec<Row>,
+pub struct Summary {
+    pub user: User,
     pub videos: Vec<Source>,
-    targets: Targets,
-    pub months: Vec<(String, usize, usize)>,
-    pub contacts: Vec<(String, usize, usize)>,
-    pub visible: Vec<usize>,
 }
-impl History {
-    pub fn load(db: &Store, uid: &str, from: &str, to: &str) -> Result<Self> {
-        let mut history = Self {
-            rows: db.list_in("", uid, "", from, to)?,
-            targets: db.targets(uid, from, to)?,
-            ..Default::default()
-        };
-        let mut videos = HashMap::new();
-        for row in &history.rows {
-            let video = videos.entry(&row.bv).or_insert_with(|| Source {
-                bv: row.bv.clone(),
-                title: row.title.clone(),
-                count: 0,
-            });
-            video.count += 1;
-        }
-        history.videos = videos.into_values().collect();
-        history
-            .videos
-            .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.bv.cmp(&b.bv)));
-
-        Ok(history)
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct Author {
+    pub uid: String,
+    pub from: String,
+    pub to: String,
+}
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub author: Author,
+    pub bv: String,
+    pub term: String,
+    pub order: u8,
+}
+pub struct Bucket {
+    pub label: String,
+    pub count: usize,
+    pub bv: String,
+    pub id: String,
+    pub root: String,
+}
+#[derive(Default)]
+pub struct Insights {
+    pub months: Vec<Bucket>,
+    pub contacts: Vec<Bucket>,
+}
+pub struct History {
+    pub summary: Arc<Summary>,
+    pub rows: Vec<Row>,
+    pub matched: usize,
+    pub page: usize,
+    pub insights: Option<Arc<Insights>>,
+}
+struct Cache {
+    version: i64,
+    scope: Scope,
+    summary: Arc<Summary>,
+    matched: usize,
+    insights: Option<Arc<Insights>>,
+}
+#[derive(Default)]
+pub struct Pager(Worker<Option<Cache>, History>);
+impl Pager {
+    pub fn cancel(&self) {
+        self.0.cancel();
     }
-    pub fn filter(&mut self, search: &str, bv: &str, order: u8) {
-        let term = search.trim().to_lowercase();
-        self.visible = (0..self.rows.len())
-            .filter(|&i| term.is_empty() || self.rows[i].item.body.to_lowercase().contains(&term))
-            .filter(|&i| bv.is_empty() || self.rows[i].bv == bv)
-            .collect();
-        self.visible.sort_by(|&i, &j| {
-            let a = &self.rows[i].item;
-            let b = &self.rows[j].item;
-            let recent = b.time.cmp(&a.time);
-            match order {
-                1 => recent.reverse(),
-                2 => b.likes.cmp(&a.likes).then(recent),
-                3 => self.rows[i].bv.cmp(&self.rows[j].bv).then(recent),
-                _ => recent,
-            }
-        });
-
-        let mut months = std::collections::BTreeMap::new();
-        let mut contacts = HashMap::new();
-        for &i in &self.visible {
-            let r = &self.rows[i];
-            let month = r
-                .item
-                .time
-                .get(..7)
-                .filter(|s| s.as_bytes()[4] == b'-')
-                .unwrap_or("时间未知");
-            months.entry(month.to_string()).or_insert((0, i)).0 += 1;
-            if let Some((uid, name)) = self.targets.get(&(r.bv.clone(), r.item.id.clone())) {
-                contacts
-                    .entry(uid)
-                    .or_insert((format!("{name}  ·  UID {uid}"), 0, i))
-                    .1 += 1;
-            }
-        }
-        self.months = months
-            .into_iter()
-            .rev()
-            .map(|(m, (n, i))| (m, n, i))
-            .collect();
-        self.contacts = contacts.into_values().collect();
-        self.contacts
-            .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    pub fn request(
+        &mut self,
+        db: &Store,
+        scope: Scope,
+        page: usize,
+        insight: bool,
+    ) -> Task<History> {
+        self.0.run(db, move |db, cache| {
+            db.read_snapshot(|db| {
+                let version = db.data_version()?;
+                if cache
+                    .as_ref()
+                    .is_none_or(|v| v.version != version || v.scope != scope)
+                {
+                    let summary = match cache.as_ref() {
+                        Some(old) if old.version == version && old.scope.author == scope.author => {
+                            old.summary.clone()
+                        }
+                        _ => Arc::new(db.history_summary(&scope.author)?),
+                    };
+                    let matched = db.build_history(&scope)?;
+                    *cache = Some(Cache {
+                        version,
+                        summary,
+                        scope,
+                        matched,
+                        insights: None,
+                    });
+                }
+                let c = cache.as_mut().expect("history selection ready");
+                let page = page.min(c.matched.saturating_sub(1) / PAGE);
+                if insight && c.insights.is_none() {
+                    c.insights = Some(Arc::new(db.history_insights()?));
+                }
+                let rows = if insight {
+                    vec![]
+                } else {
+                    db.author_page(page)?
+                };
+                Ok(History {
+                    summary: c.summary.clone(),
+                    matched: c.matched,
+                    page,
+                    rows,
+                    insights: c.insights.clone(),
+                })
+            })
+        })
     }
 }
+
+#[cfg(test)]
+mod tests;

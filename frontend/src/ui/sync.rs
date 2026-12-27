@@ -25,13 +25,14 @@ impl Library {
         self.batch.single = true;
         self.comments_view.comment_position = Position::default();
         self.comments_view.feed.reset();
+        self.comments_view.show_detail = false;
         self.comments_view.filters = Filters {
             bv: bv.clone(),
             ..Default::default()
         };
         self.comments_view.input = bv.clone();
         self.load_videos()?;
-        self.refresh()?;
+        self.request_comments(None, true)?;
         self.error.clear();
         self.status = "正在读取评论…".into();
         Ok(())
@@ -90,6 +91,15 @@ impl Library {
                     .map(|a| a.identity.uid.clone()),
             )?;
             if index != self.batch.index || !self.batch.running() {
+                if !self.batch.running()
+                    && self
+                        .batch
+                        .items
+                        .iter()
+                        .any(|i| i.state != backend::batch::State::Finished)
+                {
+                    self.pause_schedule("采集失败或暂停，请手动检查队列");
+                }
                 self.reload_queue()?;
                 self.tasks.dirty = true;
                 self.redraw.refresh_due = true;
@@ -97,8 +107,8 @@ impl Library {
             self.redraw.refresh_due |= changed;
             self.status = self.batch.summary();
         }
-        if self.redraw.refresh_due {
-            let delay = match self.comments_view.rows.len() {
+        if self.redraw.refresh_due && self.comments_view.pending.is_none() {
+            let delay = match self.comments_view.total {
                 0 => 0,
                 1..=2000 => 650,
                 2001..=20000 => 1500,
@@ -109,7 +119,9 @@ impl Library {
             {
                 self.load_videos()?;
                 self.tasks.dirty = true;
-                self.refresh()?;
+                if let Err(e) = self.request_comments(None, false) {
+                    self.error = e.to_string();
+                }
                 self.redraw.refresh_due = false;
                 self.redraw.last_redraw = std::time::Instant::now();
             }

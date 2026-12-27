@@ -95,13 +95,36 @@ fn load(agent: &ureq::Agent, db: Option<&Connection>, raw: &str) -> Result<Thumb
             params![url, bytes],
         );
         // Keep the newest 128 MiB of downloaded files.
-        let _ = db.execute("DELETE FROM images WHERE rowid IN (
-            SELECT rowid FROM (SELECT rowid, SUM(length(data)) OVER (ORDER BY rowid DESC) AS bytes FROM images)
-            WHERE bytes > 134217728)",[]);
+        let _ = trim(db, 128 << 20);
     }
     Ok(bitmap)
 }
 
+fn trim(db: &Connection, limit: i64) -> Result<()> {
+    db.execute("DELETE FROM images WHERE rowid IN (
+        SELECT rowid FROM (SELECT rowid,SUM(length(data)) OVER (ORDER BY rowid DESC) AS bytes FROM images)
+        WHERE bytes>?1)",[limit])?;
+    Ok(())
+}
+#[test]
+fn keep_newest_cache_entries() -> Result<()> {
+    let db = cache(":memory:".into())?;
+    for url in ["a", "b", "c"] {
+        db.execute("INSERT INTO images VALUES(?1,zeroblob(10))", [url])?;
+    }
+    trim(&db, 15)?;
+    assert_eq!(
+        db.query_row("SELECT group_concat(url) FROM images", [], |r| r
+            .get::<_, String>(0))?,
+        "c"
+    );
+    trim(&db, 0)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM images", [], |r| r.get::<_, usize>(0))?,
+        0
+    );
+    Ok(())
+}
 pub struct Loader {
     tx: SyncSender<String>,
     rx: Receiver<(String, Option<Thumbnail>)>,
@@ -131,7 +154,12 @@ impl Loader {
         self.rx.try_recv().ok()
     }
     pub fn clear(&self) -> Result<()> {
-        cache(self.path.clone())?.execute_batch("DELETE FROM images; VACUUM;")?;
+        self.reduce(0)
+    }
+    pub fn reduce(&self, limit: i64) -> Result<()> {
+        let db = cache(self.path.clone())?;
+        trim(&db, limit)?;
+        db.execute_batch("VACUUM;")?;
         Ok(())
     }
 }

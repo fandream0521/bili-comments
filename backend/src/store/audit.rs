@@ -166,6 +166,10 @@ pub struct Quality {
     pub total: Option<i64>,
     pub state: String,
     pub detail: String,
+    pub pending_threads: usize,
+    pub queued: bool,
+    pub needs_login: bool,
+    pub restricted: bool,
 }
 impl Store {
     pub fn snapshot_metrics(&self, id: i64, m: &Metrics) -> Result<()> {
@@ -203,15 +207,18 @@ impl Store {
                 .transpose()?
                 .unwrap_or_default();
             let note = r.get::<_, Option<String>>(6)?.unwrap_or_default();
+            let queued = r.get::<_, bool>(8)?;
+            let preview = r.get::<_, bool>(3)?;
+            let expired = note.contains("登录已失效");
             let state = if block.as_ref().is_some_and(|b| b.bv == bv) {
                 "访问受限"
-            } else if note.contains("登录已失效") {
+            } else if expired {
                 "登录失效"
             } else if m.gaps > 0 {
                 "楼中楼未齐"
-            } else if r.get::<_, bool>(8)? {
+            } else if queued {
                 "待继续"
-            } else if r.get::<_, bool>(3)? {
+            } else if preview {
                 "游客预览"
             } else if total.is_some_and(|n| saved < n) {
                 "部分收录"
@@ -238,6 +245,10 @@ impl Store {
                 total,
                 state: state.into(),
                 detail,
+                pending_threads: m.gaps,
+                queued,
+                needs_login: expired || (preview && account.is_none()),
+                restricted: block.is_some(),
             });
         }
         Ok(result)

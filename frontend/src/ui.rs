@@ -21,6 +21,7 @@ mod lifecycle;
 mod maintenance;
 mod navigation;
 mod replies;
+mod schedule;
 mod sync;
 mod tasks;
 use navigation::{Link, Position, Screen, Visit};
@@ -47,14 +48,15 @@ struct Filters {
 #[derive(Default)]
 struct Analysis {
     remote: bool,
-    sample: Vec<Row>,
-    scope: String,
+    work: analysis::Workspace,
     template: usize,
     open: bool,
     url: String,
     model: String,
     key: String,
-    report: String,
+    deepseek: bool,
+    probe: Option<backend::services::tasks::Task<String>>,
+    connection: String,
     task: Option<backend::services::tasks::Task<String>>,
 }
 impl Analysis {
@@ -63,6 +65,7 @@ impl Analysis {
             url: &self.url,
             name: &self.model,
             key: &self.key,
+            deepseek: self.deepseek,
         }
     }
 }
@@ -79,6 +82,16 @@ struct CommentsView {
     parent: Option<Row>,
     counts: (i64, i64),
     export: Option<String>,
+    exporting: Option<backend::services::comments::Export>,
+    pager: backend::services::comments::Pager,
+    pending: Option<backend::services::tasks::Task<backend::services::comments::Window>>,
+    started: Option<std::time::Instant>,
+    focus: Option<backend::threads::Key>,
+    total: usize,
+    discussions: usize,
+    sample: Vec<Row>,
+    popular: bool,
+    query_failed: bool,
 }
 #[derive(Default)]
 struct VideoCatalog {
@@ -103,6 +116,7 @@ struct Session {
     login: Option<Login>,
     confirm_remove: Option<i64>,
     account_notice: String,
+    recent: settings::Recent,
 }
 struct Refresh {
     last_redraw: std::time::Instant,
@@ -119,6 +133,7 @@ pub struct Library {
     trends: sentiment::Panel,
     kb: knowledge::Workspace,
     collection: collection::Collection,
+    scheduler: schedule::Scheduler,
     ledger: audit::Ledger,
     data: maintenance::Data,
     images: images::Images,
@@ -160,6 +175,7 @@ impl Library {
                 login: None,
                 confirm_remove: None,
                 account_notice: String::new(),
+                recent: Default::default(),
             },
             redraw: Refresh {
                 last_redraw: std::time::Instant::now(),
@@ -170,6 +186,7 @@ impl Library {
             kb: Default::default(),
             replies: Default::default(),
             collection: collection::Collection::new(&db)?,
+            scheduler: Default::default(),
             ledger: Default::default(),
             data: Default::default(),
             images: images::Images::new(storage.images()),
@@ -187,6 +204,7 @@ impl Library {
             error: String::new(),
             report: Analysis::default(),
         };
+        this.load_schedule()?;
         this.load_videos()?;
         this.refresh()?;
         Ok(this)
@@ -196,6 +214,9 @@ impl Library {
 impl App for Library {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        if self.compacting(ui) {
+            return;
+        }
         self.tick(ui);
         let width = ui.window_size().0;
         let side = (width * 0.30).clamp(300., 400.);
@@ -237,6 +258,7 @@ impl App for Library {
                         &self.db,
                         &mut self.images,
                         &self.catalog.videos,
+                        &self.storage,
                         &mut self.nav.link,
                     )
                 }),
@@ -251,6 +273,9 @@ impl App for Library {
             ui.request_repaint_after(Duration::ZERO);
         }
         self.images.finish(ui);
+        if self.comments_view.pending.is_some() {
+            ui.request_repaint_after(Duration::from_millis(30));
+        }
         if self.maintenance_busy() || self.discover.pending.is_some() {
             ui.request_repaint_after(Duration::from_millis(200));
         }
