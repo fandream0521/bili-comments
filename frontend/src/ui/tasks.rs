@@ -5,7 +5,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct Tasks {
     pub dirty: bool,
-    tab: u8,
+    pub(super) tab: u8,
     history: Vec<Record>,
     count: usize,
     page: usize,
@@ -197,8 +197,11 @@ impl Library {
                 self.tasks.dirty = false;
                 if self.tasks.tab == 4 {
                     match self.db.quality(uid) {
-                        Ok(q) => self.ledger.quality = q,
-                        Err(e) => self.error = e.to_string(),
+                        Ok(q) => self.ledger.quality.replace(q),
+                        Err(e) => {
+                            self.ledger.quality = Default::default();
+                            self.error = e.to_string();
+                        }
                     }
                 } else {
                     let active = self.batch.active().map_or(0, |i| i.attempt);
@@ -219,7 +222,17 @@ impl Library {
                 }
             }
             if self.tasks.tab == 4 {
-                self.quality_panel(ui);
+                if self.quality_panel(ui, can_start && self.collection.checking.is_none()) {
+                    self.tasks.dirty = true;
+                    match self.queue_quality_selection() {
+                        Ok(()) => {
+                            self.tasks.tab = 0;
+                            self.tasks.page = 0;
+                            self.error.clear();
+                        }
+                        Err(e) => self.error = e.to_string(),
+                    }
+                }
                 return;
             }
             if self.tasks.tab == 0 && !busy && n > 0 {
