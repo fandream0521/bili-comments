@@ -154,7 +154,7 @@ impl Analysis {
             )
             .aria_label("分析模板")
             .w_fill();
-            Library::model_inputs(ui, self);
+            Library::model_inputs(ui, self, false);
             ui.text("下一步可排除评论，确认后才会向模型提交。")
                 .muted()
                 .text_sm()

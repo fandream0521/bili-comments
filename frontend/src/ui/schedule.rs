@@ -10,6 +10,18 @@ pub(super) struct Scheduler {
     selection: String,
     notice: String,
 }
+impl Scheduler {
+    pub(super) fn status(&self) -> String {
+        match self.timer.remaining(Instant::now()) {
+            Some(left) => format!(
+                "{} 个视频 · 约 {} 分钟后检查",
+                self.timer.plan.videos.len(),
+                left.as_secs().div_ceil(60)
+            ),
+            None => "已关闭".into(),
+        }
+    }
+}
 impl Library {
     fn schedule_uid(&self) -> Option<&str> {
         self.session
@@ -83,12 +95,7 @@ impl Library {
         ui.column().p(20).w_fill().gap(10).bg(theme.surface).bordered().rounded(12).children(|ui|{
             ui.row().w_fill().items_center().gap(12).children(|ui|{
                 ui.heading("定时增量同步");
-                let status=match s.timer.remaining(Instant::now()){
-                    Some(left)=>format!("{} 个视频 · 约 {} 分钟后检查",s.timer.plan.videos.len(),left.as_secs().div_ceil(60)),
-                    None=>"已关闭".into()
-                };
-                ui.text(status).text_color(theme.accent);
-                ui.spacer();
+                ui.text(s.status()).w_fill().truncate().tooltip(s.status()).text_color(theme.accent);
                 ui.text(uid.as_ref().map_or("游客".into(),|id|format!("UID {id}"))).muted();
             });
             ui.text("仅在程序打开时运行，启动或换号后重新计时。忙时跳过，失败或暂停后需手动启用。沿用单次上限，不执行完整复查。").text_sm().w_fill().muted();
@@ -113,7 +120,7 @@ impl Library {
                 ui.checkbox(&mut s.draft.enabled,"启用");
                 ui.text("每");
                 ui.text_input(&mut s.interval).w(82).aria_label("定时间隔");
-                ui.text("分钟 · 15 至 10080").muted();
+                ui.text("分钟").muted();
                 ui.spacer();
                 if ui.button("保存定时设置").primary().clicked(){
                     if s.draft.enabled {s.draft.minutes=s.interval.trim().parse().unwrap_or_default();}
@@ -128,6 +135,7 @@ impl Library {
                     };
                 }
             });
+            ui.text("间隔可设为 15 至 10080 分钟。").muted().text_sm();
             if !s.notice.is_empty(){ui.text(&s.notice).text_sm().w_fill();}
         });
     }

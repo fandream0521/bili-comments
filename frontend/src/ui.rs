@@ -116,6 +116,7 @@ struct Session {
     login: Option<Login>,
     confirm_remove: Option<i64>,
     account_notice: String,
+    recent: settings::Recent,
 }
 struct Refresh {
     last_redraw: std::time::Instant,
@@ -174,6 +175,7 @@ impl Library {
                 login: None,
                 confirm_remove: None,
                 account_notice: String::new(),
+                recent: Default::default(),
             },
             redraw: Refresh {
                 last_redraw: std::time::Instant::now(),

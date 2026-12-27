@@ -107,13 +107,56 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
         (Screen::Users, 0),
         (Screen::Users, 1),
         (Screen::Users, 2),
+        (Screen::Settings, 0),
+        (Screen::Settings, 1),
         (Screen::Settings, 2),
+        (Screen::Settings, 5),
+        (Screen::Settings, 4),
         (Screen::Settings, 3),
     ] {
         app.nav.tab = tab;
         app.tasks.tab = tab;
         app.data.reset();
         app.switch_screen(screen);
+        if screen == Screen::Settings && tab == 0 {
+            for name in ["星图", "夜行者", "山顶观景台的望远镜"] {
+                let id = app.session.accounts.reserve()?;
+                app.session.accounts.save(
+                    id,
+                    backend::accounts::Identity {
+                        name: name.into(),
+                        uid: (10000 + id).to_string(),
+                    },
+                )?;
+            }
+            for (index, (title, state, note)) in [
+                ("山顶的日出", "已完成", "读取 120 条，新增 36 条"),
+                ("城市夜景", "已暂停", "已保存进度"),
+                ("夜间的山路", "已完成", "读取 83 条，新增 22 条"),
+                ("在城市边缘看星空", "已完成", "读取 153 条，新增 12 条"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let item = backend::search::Hit {
+                    bv: format!("BV{:010}", index + 3),
+                    title: title.into(),
+                    ..Default::default()
+                };
+                let uid = app
+                    .session
+                    .accounts
+                    .current()
+                    .unwrap()
+                    .identity
+                    .uid
+                    .as_str();
+                app.db
+                    .end_attempt(app.db.begin_attempt(Some(uid), &item)?, state, note)?;
+            }
+            app.identity_changed()?;
+            settle(&mut app)?;
+        }
         if screen == Screen::Users && tab == 1 {
             let mut extra: store::Page = serde_json::from_value(serde_json::json!({
                 "bv":"BV0000000002","title":"另一段观景台记录","gate":false,"rows":[]
@@ -131,7 +174,13 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
             (false, 1240, 780),
             (true, 1240, 780),
             (false, 900, 575),
+            (false, 1920, 1080),
+            (true, 1360, 768),
+            (true, 1920, 1080),
         ] {
+            if w >= 1360 && screen != Screen::Settings {
+                continue;
+            }
             let mut target = cpui::Offscreen::new(w as f32, h as f32, 1.)?;
             let mut ctx = cpui::Context::new(theme(dark));
             let start = Instant::now();
@@ -148,7 +197,7 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
                 app.users.assert_profile_page(tab == 2);
             }
             if let Some(dir) = std::env::var_os("FEED_RENDER")
-                && dark == (w == 900)
+                && dark == (w == 900 || w == 1360)
             {
                 let pixels: Vec<_> = target
                     .snapshot()

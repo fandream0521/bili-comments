@@ -35,8 +35,16 @@ impl Collection {
 }
 impl Library {
     pub(super) fn collection_settings(&mut self, ui: &mut Ui<'_>) {
+        settings::columns(ui, |ui, secondary| {
+            if secondary {
+                self.collection_status(ui)
+            } else {
+                self.collection_limits(ui)
+            }
+        });
+    }
+    fn collection_limits(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        self.schedule_settings(ui);
         let c = &mut self.collection;
         ui.column()
             .p(24)
@@ -90,6 +98,11 @@ impl Library {
                     ui.text(&c.message).w_fill().text_color(theme.accent);
                 });
             });
+    }
+    fn collection_status(&mut self, ui: &mut Ui<'_>) {
+        self.schedule_settings(ui);
+        let theme = ui.theme();
+        let c = &self.collection;
         ui.column()
             .p(22)
             .w_fill()
@@ -110,6 +123,7 @@ impl Library {
             });
     }
     pub(super) fn reload_queue(&mut self) -> anyhow::Result<()> {
+        self.session.recent = Default::default();
         self.collection.queued = self.db.queue(
             self.session
                 .accounts

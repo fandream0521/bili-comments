@@ -182,70 +182,125 @@ impl Library {
         let d = &mut self.data;
         let db = self.storage.database();
 
-        ui.column().p(20).w_fill().gap(12).bg(t.surface).bordered().rounded(12).children(|ui| {
-            ui.row().w_fill().items_center().gap(12).children(|ui| {
-                ui.heading(if self.nav.tab == 4 { "运行诊断" } else { "本地数据" });
-                ui.spacer();
-                if ui.button("刷新").small().outline().clicked() {
-                    d.loaded = false;
-                    d.pending = None;
+        settings::columns(ui, |ui, secondary| {
+            if secondary {
+                if self.nav.tab == 4 {
+                    settings::card(ui, |ui| {
+                        ui.heading("近期限制与手动检查");
+                        ui.text("记录时间为北京时间").text_sm().muted();
+                        if d.log.is_empty() {
+                            ui.text("暂无记录").muted();
+                        }
+                        for s in &d.log {
+                            ui.text(s).w_fill().text_sm().selectable();
+                        }
+                    });
+                } else if d.pending.is_none() {
+                    d.exchange(ui, busy, &mut action);
                 }
-                if ui.button("复制目录").outline().small().clicked() {
-                    ui.copy_text(db.parent().unwrap().display().to_string());
-                }
-            });
-            ui.text(format!("{}   ·   主文件 {}   ·   图片缓存 {}", db.display(), size(d.usage.main), size(d.usage.images)))
+                return;
+            }
+            settings::card(ui, |ui| {
+                ui.row().w_fill().items_center().gap(12).children(|ui| {
+                    ui.heading(if self.nav.tab == 4 {
+                        "运行诊断"
+                    } else {
+                        "本地数据"
+                    });
+                    ui.spacer();
+                    if ui.button("刷新").small().outline().clicked() {
+                        d.loaded = false;
+                        d.pending = None;
+                    }
+                    if ui.button("复制目录").outline().small().clicked() {
+                        ui.copy_text(db.parent().unwrap().display().to_string());
+                    }
+                });
+                ui.text(format!(
+                    "{}   ·   主文件 {}   ·   图片缓存 {}",
+                    db.display(),
+                    size(d.usage.main),
+                    size(d.usage.images)
+                ))
                 .selectable()
                 .w_fill()
                 .text_sm()
                 .muted();
-            if !d.notice.is_empty() {
-                ui.text(&d.notice).w_fill().selectable().text_color(t.accent);
-            }
-            if self.nav.tab == 4 {
-                let account = self
-                    .session
-                    .accounts
-                    .current()
-                    .map(|a| format!("{} · UID {}", a.identity.name, a.identity.uid))
-                    .unwrap_or_else(|| "游客".into());
-                let state = if self.collection.blocked.is_some() { "访问受限，已暂停" } else { "未记录限制" };
-                ui.text(format!("{account}   ·   {state}   ·   最近评论列表刷新 {} ms", self.redraw.refresh_ms)).w_fill();
-                ui.separator();
-                ui.text("当前身份最近采集").font_semibold();
-                if let Some(m) = self.batch.active().map(|i| &i.metrics).or(d.latest.as_ref()) {
-                    ui.text(m.line()).w_fill();
-                    ui.text(m.timings()).muted().w_fill();
-                    ui.text("最近 20 次评论响应 · 相对采集启动时间").font_medium();
-                    if m.recent.is_empty() {
-                        ui.text("尚无响应记录").muted();
+                if !d.notice.is_empty() {
+                    ui.text(&d.notice)
+                        .w_fill()
+                        .selectable()
+                        .text_color(t.accent);
+                }
+                if self.nav.tab == 4 {
+                    let account = self
+                        .session
+                        .accounts
+                        .current()
+                        .map(|a| format!("{} · UID {}", a.identity.name, a.identity.uid))
+                        .unwrap_or_else(|| "游客".into());
+                    let state = if self.collection.blocked.is_some() {
+                        "访问受限，已暂停"
+                    } else {
+                        "未记录限制"
+                    };
+                    ui.text(format!(
+                        "{account}   ·   {state}   ·   最近评论列表刷新 {} ms",
+                        self.redraw.refresh_ms
+                    ))
+                    .w_fill();
+                    ui.separator();
+                    ui.text("当前身份最近采集").font_semibold();
+                    if let Some(m) = self
+                        .batch
+                        .active()
+                        .map(|i| &i.metrics)
+                        .or(d.latest.as_ref())
+                    {
+                        ui.text(m.line()).w_fill();
+                        ui.text(m.timings()).muted().w_fill();
+                        ui.text("最近 20 次评论响应 · 相对采集启动时间")
+                            .font_medium();
+                        if m.recent.is_empty() {
+                            ui.text("尚无响应记录").muted();
+                        }
+                        for s in m.recent.iter().rev() {
+                            ui.text(s).w_fill().text_sm().muted();
+                        }
+                    } else {
+                        ui.text("暂无任务耗时记录").muted();
                     }
-                    for s in m.recent.iter().rev() {
-                        ui.text(s).text_sm().muted();
-                    }
-                } else {
-                    ui.text("暂无任务耗时记录").muted();
+                    return;
                 }
-                ui.separator();
-                ui.text("近期限制与手动检查 · 北京时间").font_semibold();
-                if d.log.is_empty() {
-                    ui.text("暂无记录").muted();
+                let space = &d.usage;
+                ui.text(format!(
+                    "数据库页 {}   ·   空闲页 {}   ·   写入日志 {}",
+                    size(space.pages),
+                    size(space.free),
+                    size(space.wal)
+                ))
+                .text_sm()
+                .w_fill();
+                ui.text(format!(
+                    "备份 {}   ·   CSV 导出 {}   ·   交换文件 {}",
+                    size(space.backups),
+                    size(space.exports),
+                    size(space.exchange)
+                ))
+                .text_sm()
+                .w_fill();
+                ui.progress(1. - space.free as f64 / space.pages.max(1) as f64)
+                    .w_fill();
+                ui.text("进度条表示数据库已用页比例。空闲页可以复用，压缩可回收部分磁盘空间。")
+                    .text_sm()
+                    .muted()
+                    .w_fill();
+                if busy {
+                    ui.text("请等待采集、检查、登录、审核或分析结束后再管理数据。")
+                        .muted();
                 }
-                for s in &d.log {
-                    ui.text(s).text_sm().selectable();
-                }
-                return;
-            }
-            let space=&d.usage;
-            ui.text(format!("数据库页 {}   ·   空闲页 {}   ·   写入日志 {}",size(space.pages),size(space.free),size(space.wal))).text_sm().w_fill();
-            ui.text(format!("备份 {}   ·   CSV 导出 {}   ·   交换文件 {}",size(space.backups),size(space.exports),size(space.exchange))).text_sm().w_fill();
-            ui.progress(1.-space.free as f64/space.pages.max(1) as f64).w_fill();
-            ui.text("进度条表示数据库已用页比例。空闲页可以复用，压缩可回收部分磁盘空间。").text_sm().muted().w_fill();
-            if busy {
-                ui.text("请等待采集、检查、登录、审核或分析结束后再管理数据。").muted();
-            }
-            if let Some(confirm) = &d.pending {
-                let prompt = match confirm {
+                if let Some(confirm) = &d.pending {
+                    let prompt = match confirm {
                     Action::Restore(file, full) => format!(
                         "将用 {file} 替换视频、评论、版本和采集记录。{}清空提及候选，保留本机账号、设置和处理保护，暂停回复模拟。",
                         if *full {
@@ -263,77 +318,63 @@ impl Library {
                     Action::Cache(false) => "将清空图片缓存，查看图片时会重新加载。".into(),
                     _ => String::new(),
                 };
-                ui.text(prompt).text_color(t.danger).w_fill();
-                if !matches!(confirm, Action::Cache(_)|Action::Compact) {
-                    ui.text("操作前将自动备份。备份失败时将取消操作。").muted();
-                }
-                ui.row().w_fill().gap(12).children(|ui| {
-                    if ui.button("取消").outline().clicked() {
-                        d.pending = None;
+                    ui.text(prompt).text_color(t.danger).w_fill();
+                    if !matches!(confirm, Action::Cache(_) | Action::Compact) {
+                        ui.text("操作前将自动备份。备份失败时将取消操作。").muted();
                     }
-                    if ui.button("确认执行").primary().disabled(busy).clicked() {
-                        action = d.pending.take();
+                    ui.row().w_fill().gap(12).children(|ui| {
+                        if ui.button("取消").outline().clicked() {
+                            d.pending = None;
+                        }
+                        if ui.button("确认执行").primary().disabled(busy).clicked() {
+                            action = d.pending.take();
+                        }
+                    });
+                    return;
+                }
+                ui.row().w_fill().gap(10).children(|ui| {
+                    if ui.button("立即备份").primary().disabled(busy).clicked() {
+                        action = Some(Action::Backup);
+                    }
+                    if ui.button("检查完整性").outline().disabled(busy).clicked() {
+                        action = Some(Action::Check);
+                    }
+                    if ui.button("压缩数据库").outline().disabled(busy).clicked() {
+                        d.pending = Some(Action::Compact);
                     }
                 });
-                return;
-            }
-            ui.row().w_fill().gap(10).children(|ui| {
-                if ui.button("立即备份").primary().disabled(busy).clicked() {
-                    action = Some(Action::Backup);
-                }
-                if ui.button("检查完整性").outline().disabled(busy).clicked() {
-                    action = Some(Action::Check);
-                }
-                if ui.button("压缩数据库").outline().disabled(busy).clicked(){d.pending=Some(Action::Compact);}
-                if ui.button("保留最近 32 MiB").ghost().disabled(busy).clicked(){d.pending=Some(Action::Cache(true));}
-                if ui.button("清空图片缓存").ghost().disabled(busy).clicked() {
-                    d.pending = Some(Action::Cache(false));
-                }
-            });
-            ui.text("备份含评论、UID、任务、分类、知识、角色、草稿和分析报告。默认只恢复评论及采集记录，关联分类需复核。恢复后回复模拟暂停。")
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text("图片缓存").font_medium();
+                    ui.spacer();
+                    if ui
+                        .button("保留最近 32 MiB")
+                        .outline()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        d.pending = Some(Action::Cache(true));
+                    }
+                    if ui.button("清空图片缓存").ghost().disabled(busy).clicked() {
+                        d.pending = Some(Action::Cache(false));
+                    }
+                });
+                ui.text("备份含评论、UID、任务、分类、知识、角色、草稿和分析报告。默认只恢复评论及采集记录，关联分类需复核。恢复后回复模拟暂停。")
                 .text_sm()
                 .muted()
                 .w_fill();
-            if !d.backups.is_empty() {
-                ui.checkbox(&mut d.restore_v2, "同时恢复知识库、分类、角色、草稿和报告（旧备份缺少报告表时保留本机报告）");
-                ui.row().w_fill().gap(12).items_center().children(|ui| {
-                    ui.select(&mut d.backup, &d.backups).w_fill().aria_label("备份文件");
-                    if ui.button("恢复备份").outline().disabled(busy).clicked() {
-                        d.pending = Some(Action::Restore(d.backup.clone(), d.restore_v2));
-                    }
-                });
-            }
-        });
-        if self.nav.tab == 4 || d.pending.is_some() {
-            return;
-        }
-        ui.column().w_fill().p(20).bg(t.surface).bordered().rounded(12).gap(12).children(|ui| {
-            ui.row().w_fill().items_center().gap(10).children(|ui| {
-                ui.text("数据交换").font_semibold().text_size(17);
-                ui.spacer();
-                if ui.button("导出全库 JSONL").outline().disabled(busy).clicked() {
-                    action = Some(Action::Export);
-                }
-            });
-            ui.text("将本程序导出的 .jsonl 文件放入 Exchange 目录后刷新。包含昵称、UID 和正文，导入时跳过相同视频下已有的评论 ID。")
-                .w_fill()
-                .muted()
-                .text_sm();
-            if !d.files.is_empty() {
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.select(&mut d.file, &d.files).w_fill().aria_label("交换文件");
-                    if ui.button("合并导入").outline().disabled(busy).clicked() {
-                        action = Some(Action::Import(d.file.clone()));
-                    }
-                });
-            }
-            ui.separator();
-            ui.text("清理本地记录").font_semibold().text_size(17);
-            ui.row().w_fill().gap(12).children(|ui| {
-                ui.select(&mut d.video, &[(false, "按用户 UID"), (true, "按视频 BV")]).w(146).aria_label("清理范围");
-                ui.text_input(&mut d.target).placeholder(if d.video { "完整 BV 号" } else { "精确 UID" }).w_fill();
-                if ui.button("删除记录").outline().disabled(busy || d.target.trim().is_empty()).clicked() {
-                    d.pending = Some(Action::Remove(d.video, d.target.trim().to_string()));
+                if !d.backups.is_empty() {
+                    ui.checkbox(
+                        &mut d.restore_v2,
+                        "同时恢复知识库、分类、角色、草稿和报告（旧备份缺少报告表时保留本机报告）",
+                    );
+                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                        ui.select(&mut d.backup, &d.backups)
+                            .w_fill()
+                            .aria_label("备份文件");
+                        if ui.button("恢复备份").outline().disabled(busy).clicked() {
+                            d.pending = Some(Action::Restore(d.backup.clone(), d.restore_v2));
+                        }
+                    });
                 }
             });
         });
@@ -346,5 +387,68 @@ impl Library {
                 Err(e) => self.error = e.to_string(),
             }
         }
+    }
+}
+
+impl Data {
+    fn exchange(&mut self, ui: &mut Ui<'_>, busy: bool, action: &mut Option<Action>) {
+        settings::card(ui, |ui| {
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                ui.text("数据交换").font_semibold().text_size(17);
+                ui.spacer();
+                if ui
+                    .button("导出全库 JSONL")
+                    .outline()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    *action = Some(Action::Export);
+                }
+            });
+            ui.text("将本程序导出的 .jsonl 文件放入 Exchange 目录后刷新。包含昵称、UID 和正文，导入时跳过相同视频下已有的评论 ID。")
+                .w_fill()
+                .muted()
+                .text_sm();
+            if !self.files.is_empty() {
+                ui.row().w_fill().gap(12).children(|ui| {
+                    ui.select(&mut self.file, &self.files)
+                        .w_fill()
+                        .aria_label("交换文件");
+                    if ui.button("合并导入").outline().disabled(busy).clicked() {
+                        *action = Some(Action::Import(self.file.clone()));
+                    }
+                });
+            }
+        });
+        settings::card(ui, |ui| {
+            ui.text("清理本地记录").font_semibold().text_size(17);
+            ui.text("按 UID 或 BV 号删除本机评论与相关报告，确认后将先自动备份。")
+                .muted()
+                .text_sm()
+                .w_fill();
+            ui.row().w_fill().gap(10).children(|ui| {
+                ui.select(
+                    &mut self.video,
+                    &[(false, "按用户 UID"), (true, "按视频 BV")],
+                )
+                .w(146)
+                .aria_label("清理范围");
+                ui.text_input(&mut self.target)
+                    .placeholder(if self.video {
+                        "完整 BV 号"
+                    } else {
+                        "精确 UID"
+                    })
+                    .w_fill();
+                if ui
+                    .button("删除记录")
+                    .outline()
+                    .disabled(busy || self.target.trim().is_empty())
+                    .clicked()
+                {
+                    self.pending = Some(Action::Remove(self.video, self.target.trim().to_string()));
+                }
+            });
+        });
     }
 }

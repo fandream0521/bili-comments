@@ -1,5 +1,9 @@
 use super::*;
 use cpui::CursorIcon;
+mod layout;
+mod recent;
+pub(super) use layout::{card, columns};
+pub(super) use recent::Recent;
 
 enum Choice {
     Switch(Option<i64>),
@@ -84,7 +88,7 @@ impl Library {
         }
         self.session.account_notice = outcome.unwrap_or_else(|err| err.to_string());
     }
-    pub(super) fn model_inputs(ui: &mut Ui<'_>, a: &mut Analysis) {
+    pub(super) fn model_inputs(ui: &mut Ui<'_>, a: &mut Analysis, labels: bool) {
         use backend::services::analysis::{DEEPSEEK_URL, FLASH};
         let mut changed = ui
             .select(
@@ -124,12 +128,18 @@ impl Library {
                 changed = true;
             }
         }
+        if labels {
+            ui.text("模型名称").font_medium();
+        }
         changed |= ui
             .text_input(&mut a.model)
             .placeholder("模型名称")
             .w_fill()
             .changed();
         if !a.deepseek {
+            if labels {
+                ui.text("API Key").font_medium();
+            }
             changed |= ui
                 .text_input(&mut a.key)
                 .placeholder("API Key（仅本次运行）")
@@ -168,151 +178,200 @@ impl Library {
             ui.text(&a.connection).w_fill().text_sm();
         });
     }
-    pub(super) fn settings_page(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
-        let margin = ((ui.window_size().0 - 900.) / 2.).max(24.);
-        ui.column().fill().px(margin).py(20).gap(16).children(|ui| {
-            if ui.tabs(&mut self.nav.tab, &[(0, "账号信息"), (1, "AI 模型"),(2,"采集设置"),(5,"自动回复"),(3,"数据管理"),(4,"运行诊断")]).line().changed(){self.data.reset();}
-            if self.nav.tab==5 {
-                self.reply_settings(ui);
-                return;
-            }
-            ui.scroll().fill().gap(15).children(|ui| {
-                if self.nav.tab == 0 {
-                    self.account_page(ui);
-                    let c=backend::reply::Capabilities::default();
-                    if !c.manual() && !c.automatic(){
-                        ui.text("回复权限未核实 · 提及通知、原评在线读取、指定回复、结果核验及自动发布均未启用。可在评论详情查证、写草稿、复制并前往视频。").muted().w_fill();
-                        if ui.button("预览自动回复规则").outline().clicked(){self.nav.link=Some(Link::Rules);}
-                    }
-                } else if self.nav.tab>=3 {self.maintenance(ui);} else if self.nav.tab==2 {
-                    self.collection_settings(ui);
+    fn settings_content(&mut self, ui: &mut Ui<'_>) {
+        match self.nav.tab {
+            0 => columns(ui, |ui, secondary| {
+                if secondary {
+                    self.identity_info(ui)
                 } else {
-                    ui.column().p(24).w_fill().gap(15).bg(theme.surface).bordered().rounded(12)
-                        .children(|ui| {
-                            ui.heading("AI 模型");
-                            Self::model_inputs(ui, &mut self.report);
-                            self.model_test(ui);
-                            ui.text("配置仅在本次运行中生效，换号后请重新选择。主动分析或确认生成草稿时才发送正文。正反面任务经确认后分批发送评论和精简上文，草稿还会发送选中的已授权资料。")
-                                .muted().w_fill();
-                        });
+                    self.account_page(ui)
+                }
+            }),
+            1 => columns(ui, |ui, secondary| {
+                if secondary {
+                    card(ui, |ui| {
+                        ui.heading("连接测试");
+                        self.model_test(ui);
+                    });
+                    card(ui, |ui| {
+                        ui.heading("发送给模型的内容");
+                        for (icon, title, description) in [
+                            (
+                                Icon::MessageCircle,
+                                "评论分析",
+                                "预览并确认后，仅提交勾选的正文和编号。",
+                            ),
+                            (
+                                Icon::Table,
+                                "正反面分类",
+                                "分批发送评价目标、评论正文和精简上文。",
+                            ),
+                            (
+                                Icon::Layers,
+                                "回复草稿",
+                                "提交上下文、角色设定和选中的已授权资料。",
+                            ),
+                        ] {
+                            layout::note(ui, icon, title, description);
+                        }
+                        ui.text("正文可能含个人信息，请在提交前核对。")
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                    });
+                } else {
+                    card(ui, |ui| {
+                        ui.heading("AI 模型");
+                        ui.text("模型来源").font_medium();
+                        Self::model_inputs(ui, &mut self.report, true);
+                        ui.separator();
+                        layout::note(
+                            ui,
+                            Icon::Shield,
+                            "仅本次运行有效",
+                            "切换账号或退出程序后需重新配置。更改接口地址会清空手动填写的密钥。",
+                        );
+                    });
+                }
+            }),
+            2 => self.collection_settings(ui),
+            _ => self.maintenance(ui),
+        }
+        if matches!(self.nav.tab, 0 | 2) && ui.window_size().0 >= 1360. {
+            self.recent_settings_activity(ui);
+        }
+    }
+    fn identity_info(&mut self, ui: &mut Ui<'_>) {
+        card(ui, |ui| {
+            ui.heading("登录与切换");
+            layout::note(
+                ui,
+                Icon::Globe,
+                "官方窗口登录",
+                "请在 B 站窗口完成验证，程序最多等待 10 分钟。免登录时长由 B 站决定。",
+            );
+            layout::note(
+                ui,
+                Icon::Shield,
+                "账号独立保存",
+                "采集前会核对身份。登录失效时，请在对应账号旁点击「重新登录」。",
+            );
+            layout::note(
+                ui,
+                Icon::Refresh,
+                "更换采集身份",
+                "切换时会停止当前采集。下次启动将沿用退出时的身份。",
+            );
+        });
+        let c = backend::reply::Capabilities::default();
+        if !c.manual() && !c.automatic() {
+            card(ui, |ui| {
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.heading("回复权限");
+                    ui.badge("仅模拟");
+                });
+                ui.text("可在评论详情查证、写草稿并复制。当前未启用站内提及通知、在线核验和发布。")
+                    .muted()
+                    .w_fill();
+                if ui.button("预览自动回复规则").outline().clicked() {
+                    self.nav.link = Some(Link::Rules);
                 }
             });
-        });
+        }
     }
     fn account_page(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let mut action = None;
         let busy = self.session.login.is_some();
-        ui.column()
-            .w_fill()
-            .bg(theme.surface)
-            .bordered()
-            .rounded(12)
-            .p(22)
-            .gap(15)
-            .children(|ui| {
-                ui.row().w_fill().items_center().gap(12).children(|ui| {
-                    ui.column().w_fill().gap(5).children(|ui| {
-                        ui.heading("采集身份");
-                        ui.text(
-                            "下次启动会沿用当前身份。点击账号或游客即可切换，切换时会停止正在运行的采集。",
-                        )
+        card(ui, |ui| {
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.column().w_fill().gap(5).children(|ui| {
+                    ui.heading("采集身份");
+                    ui.text("点击账号或游客即可切换。切换身份会停止正在运行的采集。")
                         .muted()
                         .text_sm()
                         .w_fill();
+                });
+                if let Some(login) = &self.session.login {
+                    ui.spinner();
+                    if ui.button("取消登录").outline().clicked() {
+                        login.cancel();
+                    }
+                } else if ui
+                    .button("登录 B 站")
+                    .icon(Icon::UserPlus)
+                    .primary()
+                    .clicked()
+                {
+                    action = Some(Choice::Login(None));
+                }
+            });
+            if busy {
+                ui.text("请在 B 站官方窗口扫码或登录，验证通过后会自动添加账号。")
+                    .text_color(theme.accent)
+                    .w_fill();
+            } else if !self.session.account_notice.is_empty() {
+                ui.text(&self.session.account_notice)
+                    .text_color(theme.foreground)
+                    .w_fill();
+            }
+            let active = self.session.accounts.current().map(|a| a.id);
+            if account_row(ui, None, active.is_none(), busy) {
+                action = Some(Choice::Switch(None));
+            }
+            ui.separator();
+            ui.text(format!(
+                "已保存的账号  ·  {}",
+                self.session.accounts.saved.len()
+            ))
+            .font_semibold();
+            if self.session.accounts.saved.is_empty() {
+                ui.column()
+                    .w_fill()
+                    .gap(9)
+                    .items_center()
+                    .py(20)
+                    .children(|ui| {
+                        ui.icon(Icon::Users).size(30).text_color(theme.accent);
+                        ui.text("还没有登录过的账号").font_medium();
+                        ui.text("登录后，这里会显示昵称和 UID。").text_sm().muted();
                     });
-                    if let Some(login) = &self.session.login {
-                        ui.spinner();
-                        if ui.button("取消登录").outline().clicked() {
-                            login.cancel();
+            }
+            for account in &self.session.accounts.saved {
+                let id = account.id;
+                ui.key(id, |ui| {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        if account_row(ui, Some(&account.identity), active == Some(id), busy) {
+                            action = Some(Choice::Switch(Some(id)));
                         }
-                    } else if ui
-                        .button("登录 B 站")
-                        .icon(Icon::UserPlus)
-                        .primary()
-                        .clicked()
-                    {
-                        action = Some(Choice::Login(None));
+                        if ui.button("重新登录").outline().disabled(busy).clicked() {
+                            action = Some(Choice::Login(Some(account.identity.uid.clone())));
+                        }
+                        if ui
+                            .button("移除")
+                            .ghost()
+                            .icon(Icon::Trash)
+                            .disabled(busy)
+                            .clicked()
+                        {
+                            self.session.confirm_remove = Some(id);
+                        }
+                    });
+                    if self.session.confirm_remove == Some(id) {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text("移除此账号及本机登录数据？已收录的评论会保留。")
+                                .w_fill();
+                            if ui.button("取消").outline().clicked() {
+                                self.session.confirm_remove = None;
+                            }
+                            if ui.button("确认移除").primary().clicked() {
+                                action = Some(Choice::Remove(id));
+                            }
+                        });
                     }
                 });
-                if busy {
-                    ui.text("请在 B 站官方窗口扫码或登录，验证通过后会自动添加账号。")
-                        .text_color(theme.accent)
-                        .w_fill();
-                } else if !self.session.account_notice.is_empty() {
-                    ui.text(&self.session.account_notice)
-                        .text_color(theme.foreground)
-                        .w_fill();
-                }
-                let active = self.session.accounts.current().map(|a| a.id);
-                if account_row(ui, None, active.is_none(), busy) {
-                    action = Some(Choice::Switch(None));
-                }
-                ui.separator();
-                ui.text(format!("已保存的账号  ·  {}", self.session.accounts.saved.len()))
-                    .font_semibold();
-                if self.session.accounts.saved.is_empty() {
-                    ui.column()
-                        .w_fill()
-                        .gap(9)
-                        .items_center()
-                        .py(20)
-                        .children(|ui| {
-                            ui.icon(Icon::Users).size(30).text_color(theme.accent);
-                            ui.text("还没有登录过的账号").font_medium();
-                            ui.text("登录后，这里会显示昵称和 UID。").text_sm().muted();
-                        });
-                }
-                for account in &self.session.accounts.saved {
-                    let id = account.id;
-                    ui.key(id, |ui| {
-                        ui.row().w_fill().gap(10).items_center().children(|ui| {
-                            if account_row(ui, Some(&account.identity), active == Some(id), busy) {
-                                action = Some(Choice::Switch(Some(id)));
-                            }
-                            if ui.button("重新登录").outline().disabled(busy).clicked() {
-                                action = Some(Choice::Login(Some(account.identity.uid.clone())));
-                            }
-                            if ui
-                                .button("移除")
-                                .ghost()
-                                .icon(Icon::Trash)
-                                .disabled(busy)
-                                .clicked()
-                            {
-                                self.session.confirm_remove = Some(id);
-                            }
-                        });
-                        if self.session.confirm_remove == Some(id) {
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.text("移除此账号及本机登录数据？已收录的评论会保留。")
-                                    .w_fill();
-                                if ui.button("取消").outline().clicked() {
-                                    self.session.confirm_remove = None;
-                                }
-                                if ui.button("确认移除").primary().clicked() {
-                                    action = Some(Choice::Remove(id));
-                                }
-                            });
-                        }
-                    });
-                }
-            });
-        ui.row()
-            .w_fill()
-            .gap(9)
-            .px(5)
-            .items_center()
-            .children(|ui| {
-                ui.icon(Icon::Shield).size(17).text_color(theme.accent);
-                ui.text(
-                    "登录窗口最多等待 10 分钟。各账号在本机分开保存，免登录时长由 B 站决定。采集前会核对身份，失效后请点“重新登录”。",
-                )
-                .muted()
-                .text_sm()
-                .w_fill();
-            });
+            }
+        });
         if let Some(choice) = action
             && let Err(e) = self.choose(choice)
         {
@@ -332,7 +391,7 @@ fn account_row(
         .unwrap_or_else(|| "仅采集无需登录即可查看的评论".into());
     let theme = ui.theme();
     let color = if active {
-        layout::highlight(theme)
+        super::layout::highlight(theme)
     } else {
         theme.muted
     };

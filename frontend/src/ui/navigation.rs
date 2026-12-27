@@ -109,6 +109,9 @@ impl Library {
         if screen == Tasks {
             self.tasks.dirty = true;
         }
+        if screen == Settings {
+            self.session.recent = Default::default();
+        }
         if screen == Replies || screen == Settings {
             self.replies.dirty = true;
         }

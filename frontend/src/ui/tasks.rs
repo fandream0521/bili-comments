@@ -13,6 +13,14 @@ pub(super) struct Tasks {
     page: usize,
 }
 
+impl Tasks {
+    pub(super) fn open_history(&mut self) {
+        self.tab = 3;
+        self.page = 0;
+        self.dirty = true;
+    }
+}
+
 #[derive(PartialEq, Debug)]
 enum Action {
     Open(String),
