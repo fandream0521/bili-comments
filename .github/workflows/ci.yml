@@ -1,0 +1,60 @@
+name: Windows CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.96.1 --profile minimal --component clippy,rustfmt --no-self-update
+      - name: Verify workspace
+        env:
+          RUSTUP_TOOLCHAIN: 1.96.1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fetch --locked
+          cargo fmt --all --check
+          cargo check -p bili-backend --all-targets --locked --offline
+          cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+          cargo test --workspace --release --locked --offline
+          node tests/read-media.cjs
+          if ($env:RELEASE_TAG) { node tests/architecture.cjs $env:RELEASE_TAG }
+          else { node tests/architecture.cjs }
+          cargo build -p bili-comments --release --locked --offline
+      - name: Package Windows x64
+        if: inputs.tag != ''
+        run: |
+          $version = (Get-Item target/release/bili-comments.exe).VersionInfo
+          if ("v$($version.ProductVersion)" -ne $env:RELEASE_TAG -or $version.FileVersion -ne $version.ProductVersion) {
+            throw 'Version mismatch'
+          }
+          New-Item -ItemType Directory package | Out-Null
+          $name = "bili-comments-$env:RELEASE_TAG.exe"
+          Copy-Item target/release/bili-comments.exe "package/$name"
+          $digest = (Get-FileHash "package/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $name" | Set-Content "package/$name.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: inputs.tag != ''
+        with:
+          name: windows-x64
+          path: package/
+          if-no-files-found: error
+          retention-days: 7

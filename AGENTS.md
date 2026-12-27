@@ -54,3 +54,4 @@ cargo build -p bili-comments --release --locked --offline
 - 对外兼容承诺稳定后再发布 1.0.0。此后兼容修复升级 PATCH，兼容新增功能升级 MINOR，破坏性变更升级 MAJOR，低位归零。预发布使用 0.1.0-rc.1 等形式。
 - 发布时更新根版本号，运行 `cargo check --workspace --offline` 刷新 Cargo.lock 并核对差异。同步更新 README.md 和 CHANGELOG.md。用 `node tests/architecture.cjs vX.Y.Z` 校验计划发布的标签和变更记录。Windows 文件版本由 frontend/build.rs 和 frontend/assets/app.rc 生成。构建产物放在 Cargo 目标目录的 release 下，本机分发副本命名为 dist/bili-comments-vX.Y.Z.exe。
 - 默认分支 main。使用清晰的中文提交摘要和 feat、fix、refactor、test、docs、chore 等前缀。提交前审查暂存差异。仅在用户要求时推送或发布，使用与 Cargo 版本对应的附注标签 vX.Y.Z，核对远端标签所指提交。已发布版本和标签不覆盖，不强推。二进制文件不进源码历史。
+- 经授权发布 Windows 版本时，先推送目标标签，再单独更新 main 上的 .github/release-tag 为该标签并推送。此文件的修改会触发公开发布。工作流从标签构建并测试，仅发布程序与 SHA-256 文件。首次发布前核实标签可读，发布后核对下载文件。

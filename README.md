@@ -11,6 +11,17 @@ Windows 原生 Rust 桌面应用，使用 [CPUI 0.4.0](https://cpui.io/zh-cn/) �
 
 在项目根目录运行 `cargo build --release --locked -p bili-comments` 后，启动 Cargo 目标目录中的 `release/bili-comments.exe`。首次构建需要下载依赖。数据保存在当前用户的 `%APPDATA%\BiliComments` 目录。
 
+## 快速开始
+
+1. 打开 [Windows 发布页](https://github.com/fandream0521/bili-comments/releases)，下载对应版本的 EXE。可用 PowerShell 的 `Get-FileHash .\bili-comments-v0.0.1.exe` 与该版 .sha256 文件对照。
+2. 打开程序，在评论库粘贴 BV 号或视频链接。首次使用可先以游客身份试用。
+3. 展开一条评论查看回复，或打开「用户列表」按 UID 查看本机已收录的讨论。需要更多数据时，在设置中使用官方登录窗口。
+4. 在「统计分析」中选择视频和日期。下图使用合成数据演示正反面统计，尚未分类的条目单独显示。
+
+![正反面统计示例](docs/sentiment-demo.png)
+
+[自动检查](https://github.com/fandream0521/bili-comments/actions/workflows/ci.yml) · [提交问题和建议](https://github.com/fandream0521/bili-comments/issues/new/choose)
+
 ## 知识库跨页全选
 
 在「知识库 → 原神资料」或「原神剧情」读取目录后，点右侧「全选整个目录」即可勾选所有可读条目，包括筛选之外的条目。只想导入某一类或某个章节时，先设置分类或关键词，再勾选列表上方的「跨页全选」。括号内是当前筛选命中的可读数量。也可保留「全选本页」的用法，或逐条取消。

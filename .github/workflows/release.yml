@@ -1,0 +1,53 @@
+name: Windows Release
+on:
+  push:
+    branches: [main]
+    paths: [.github/release-tag]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.read.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: read
+        run: |
+          tag=$(cat .github/release-tag)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  build:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [version, build]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-x64
+          path: package
+      - name: Verify checksum and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd package && sha256sum -c "bili-comments-$TAG.exe.sha256")
+          awk -v h="## [${TAG#v}]" '/^## / {active=index($0,h)==1; next} active {print}' CHANGELOG.md > notes.md
+          test -s notes.md
+          echo 'Windows x64 · 需要 WebView2 Runtime。请下载 EXE，使用同名 .sha256 文件核验完整性。' >> notes.md
+          gh release create "$TAG" --verify-tag --title "B 站评论库 $TAG" --notes-file notes.md "package/bili-comments-$TAG.exe" "package/bili-comments-$TAG.exe.sha256"
