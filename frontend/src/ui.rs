@@ -21,6 +21,7 @@ mod lifecycle;
 mod maintenance;
 mod navigation;
 mod replies;
+mod schedule;
 mod sync;
 mod tasks;
 use navigation::{Link, Position, Screen, Visit};
@@ -128,6 +129,7 @@ pub struct Library {
     trends: sentiment::Panel,
     kb: knowledge::Workspace,
     collection: collection::Collection,
+    scheduler: schedule::Scheduler,
     ledger: audit::Ledger,
     data: maintenance::Data,
     images: images::Images,
@@ -179,6 +181,7 @@ impl Library {
             kb: Default::default(),
             replies: Default::default(),
             collection: collection::Collection::new(&db)?,
+            scheduler: Default::default(),
             ledger: Default::default(),
             data: Default::default(),
             images: images::Images::new(storage.images()),
@@ -196,6 +199,7 @@ impl Library {
             error: String::new(),
             report: Analysis::default(),
         };
+        this.load_schedule()?;
         this.load_videos()?;
         this.refresh()?;
         Ok(this)
@@ -205,6 +209,9 @@ impl Library {
 impl App for Library {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        if self.compacting(ui) {
+            return;
+        }
         self.tick(ui);
         let width = ui.window_size().0;
         let side = (width * 0.30).clamp(300., 400.);

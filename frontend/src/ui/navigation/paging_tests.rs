@@ -22,7 +22,7 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
             .as_nanos()
     ));
     std::fs::create_dir(&root)?;
-    let mut db = Store::open(root.join("test.db"))?;
+    let mut db = Store::open(root.join("comments.db"))?;
     let bv = "BV0000000001";
     let mut rows = vec![];
     for i in 1..=51 {
@@ -89,7 +89,28 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
     app.db
         .end_attempt(app.db.begin_attempt(None, &hit)?, "失败", "加载超时")?;
     app.reload_queue()?;
-    for screen in [Screen::Comments, Screen::Tasks] {
+    let attempt = app.db.begin_attempt(None, &hit)?;
+    app.db.snapshot_metrics(
+        attempt,
+        &store::audit::Metrics {
+            read: 153,
+            added: 23,
+            elapsed: 3200,
+            ..Default::default()
+        },
+    )?;
+    app.db.end_attempt(attempt, "已完成", "已收录")?;
+    for (screen, tab) in [
+        (Screen::Comments, 0),
+        (Screen::Tasks, 0),
+        (Screen::Tasks, 5),
+        (Screen::Users, 0),
+        (Screen::Settings, 2),
+        (Screen::Settings, 3),
+    ] {
+        app.nav.tab = tab;
+        app.tasks.tab = tab;
+        app.data.reset();
         app.switch_screen(screen);
         for (dark, w, h) in [
             (true, 900, 575),
@@ -99,7 +120,8 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
         ] {
             let mut target = cpui::Offscreen::new(w as f32, h as f32, 1.)?;
             let mut ctx = cpui::Context::new(theme(dark));
-            for _ in 0..3 {
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(3));
                 ctx.frame(&mut target, &mut app);
             }
             assert!(app.error.is_empty(), "{}", app.error);
@@ -116,7 +138,7 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
                     })
                     .collect();
                 image::save_buffer(
-                    PathBuf::from(dir).join(format!("{screen:?}-{w}.png")),
+                    PathBuf::from(dir).join(format!("{screen:?}-{tab}-{w}.png")),
                     &pixels,
                     w,
                     h,

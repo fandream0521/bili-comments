@@ -40,7 +40,11 @@ pub(crate) struct Index {
 }
 
 impl Index {
-    pub fn build(db: &Store, q: &CommentQuery<'_>) -> Result<Self> {
+    pub fn build(
+        db: &Store,
+        q: &CommentQuery<'_>,
+        totals: Option<(usize, (i64, i64))>,
+    ) -> Result<Self> {
         let mut lookup = HashMap::<String, HashMap<String, usize>>::new();
         let mut groups = Vec::<Group>::new();
         let mut sample = Vec::new();
@@ -73,13 +77,17 @@ impl Index {
             groups[i].add(rid, id, root, row.get_ref(4)?.as_str()?, row.get(5)?);
         }
         drop(lookup);
+        let (participants, counts) = match totals {
+            Some(t) => t,
+            None => (db.participants(q.bv, q.from, q.to)?, db.counts(q.bv)?),
+        };
         Ok(Self {
             groups,
             order: None,
             sample,
             total,
-            participants: db.participants(q.bv, q.from, q.to)?,
-            counts: db.counts(q.bv)?,
+            participants,
+            counts,
         })
     }
     pub fn discussions(&self) -> usize {

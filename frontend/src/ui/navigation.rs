@@ -97,6 +97,9 @@ impl Library {
         if screen == Search && self.nav.screen != Search {
             self.discover.enter(false);
         }
+        if screen != Users {
+            self.users.suspend();
+        }
         if screen == Users {
             self.users.resume();
         }

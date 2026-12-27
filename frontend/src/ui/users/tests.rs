@@ -25,20 +25,20 @@ fn scoped_directory_counts_and_number_ranges() {
     let mut d = Directory::default();
     d.scope(bv.into(), 0, 1);
     d.reload(&db).unwrap();
-    assert_eq!(d.users.len(), 2);
-    assert_eq!(d.matches.len(), 1);
-    let u = &d.users[d.matches[0]];
+    assert_eq!(d.result.total, 2);
+    assert_eq!(d.result.matched, 1);
+    let u = &d.result.rows[0];
     assert_eq!(
         (u.uid.as_str(), u.total, u.videos, u.likes),
         ("42", 1, 2, 10)
     );
     d.limits.values = ["1", "2", "2", "", "9", "10"].map(String::from);
-    d.filter();
-    assert_eq!(d.matches.len(), 1);
+    d.reload(&db).unwrap();
+    assert_eq!(d.result.matched, 1);
     d.limits.values[5] = "8".into();
     assert!(d.limits.bounds().is_none());
-    d.filter();
-    assert!(d.matches.is_empty());
+    d.reload(&db).unwrap();
+    assert!(d.result.rows.is_empty());
     let one = db.users_in(bv, "2026-03-01", "2026-03-02").unwrap();
     assert!(one.iter().all(|u| u.videos == 1));
     assert_eq!(
@@ -78,35 +78,43 @@ fn preserve_user_list_and_profile_after_opening_discussion() {
     assert_eq!(p.history.months[0].1, 1);
     assert_eq!(p.history.visible.len(), 1);
     dir.close_profile();
-    assert_eq!(dir.matches.len(), 1);
+    dir.reload(&db).unwrap();
+    assert_eq!(dir.result.matched, 1);
     assert_eq!(dir.search, "Ali");
     assert!(dir.multi && dir.field == Likes);
 }
 #[test]
 fn directory_search_multi_and_numeric_sort() {
     let mut d = Directory::default();
-    d.reload(&sample()).unwrap();
-    assert_eq!(d.users[0].uid, "42");
+    let db = sample();
+    d.reload(&db).unwrap();
+    assert_eq!(d.result.rows[0].uid, "42");
     d.field = Uid;
     d.ascending = true;
-    d.sort();
+    d.reload(&db).unwrap();
     assert_eq!(
-        d.users.iter().map(|u| u.uid.as_str()).collect::<Vec<_>>(),
+        d.result
+            .rows
+            .iter()
+            .map(|u| u.uid.as_str())
+            .collect::<Vec<_>>(),
         ["9", "42", "123"]
     );
     d.ascending = false;
-    d.sort();
-    assert_eq!(d.users[0].uid, "123");
+    d.reload(&db).unwrap();
+    assert_eq!(d.result.rows[0].uid, "123");
     d.multi = true;
     d.search = " aLi ".into();
-    d.filter();
-    assert_eq!(d.matches, [1]);
+    d.reload(&db).unwrap();
+    assert_eq!(d.result.matched, 1);
+    assert_eq!(d.result.rows[0].uid, "42");
     d.search = "123".into();
-    d.filter();
-    assert!(d.matches.is_empty());
+    d.reload(&db).unwrap();
+    assert!(d.result.rows.is_empty());
     d.multi = false;
-    d.filter();
-    assert_eq!(d.matches, [0]);
+    d.reload(&db).unwrap();
+    assert_eq!(d.result.matched, 1);
+    assert_eq!(d.result.rows[0].uid, "123");
 }
 
 #[test]

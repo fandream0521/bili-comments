@@ -36,6 +36,7 @@ impl Collection {
 impl Library {
     pub(super) fn collection_settings(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        self.schedule_settings(ui);
         let c = &mut self.collection;
         ui.column()
             .p(24)

@@ -63,6 +63,22 @@ fn pages_preserve_order_orphans_targets_and_sample() -> Result<()> {
     for scope in [
         Scope::default(),
         Scope {
+            text: "样例".into(),
+            ..Default::default()
+        },
+        Scope {
+            text: "BV0000000002".into(),
+            ..Default::default()
+        },
+        Scope {
+            text: "用户3".into(),
+            ..Default::default()
+        },
+        Scope {
+            text: "1".into(),
+            ..Default::default()
+        },
+        Scope {
             text: " 子评论 ".into(),
             ..Default::default()
         },
@@ -169,11 +185,17 @@ fn file_reader_invalidates_cache_and_export_is_not_page_limited() -> Result<()> 
             0,
         ));
     }
+    let keyword = Scope {
+        text: "更新".into(),
+        ..Default::default()
+    };
+    assert_eq!(wait(pager.request(&db, keyword.clone(), 0, 0))?.total, 0);
     let page = wait(pager.request(&db, scope.clone(), 0, 1))?;
     assert_eq!(page.feed.page, 1);
     assert!(page.total > page.rows.len());
     db.save(&serde_json::from_value(serde_json::json!({"bv":"BV0000000002","title":"样例","gate":false,"rows":[
         {"id":"999999","uid":"18","name":"新用户","root":"","parent":"","time":"2026-12-30","body":"更新","likes":9999}]}))?)?;
+    assert_eq!(wait(pager.request(&db, keyword, 0, 0))?.total, 1);
     let latest = wait(pager.request(&db, scope.clone(), 0, 0))?;
     assert_eq!(latest.total, page.total + 1);
     assert_eq!(latest.feed.groups[0].key.1, "999999");

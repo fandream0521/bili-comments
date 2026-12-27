@@ -154,6 +154,7 @@ impl Library {
         let searching = d.pending.is_some();
         let side = (ui.window_size().0 * 0.31).clamp(306., 428.);
         let mut launch = false;
+        let mut stop = false;
         let mut open = None;
         ui.row().fill().gap(16).p(18).children(|ui| {
             ui.column()
@@ -288,12 +289,7 @@ impl Library {
                                 .w_fill()
                                 .clicked()
                         {
-                            if let Err(e) = self.batch.stop(&self.db) {
-                                self.error = e.to_string();
-                            }
-                            self.tasks.dirty = true;
-                            self.redraw.refresh_due = true;
-                            self.status = self.batch.summary();
+                            stop = true;
                         }
                         if !busy && ui.button("返回评论库").primary().w_fill().clicked() {
                             self.nav.screen = Screen::Comments;
@@ -412,6 +408,9 @@ impl Library {
                     )
                     .unwrap_or_default();
             }
+        }
+        if stop {
+            self.stop_capture();
         }
         if let Some(bv) = open {
             self.nav.link = Some(Link::Comments(bv, 0));

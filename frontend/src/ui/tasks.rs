@@ -1,4 +1,5 @@
 use super::*;
+mod throughput;
 use backend::{search::Hit, store::tasks::Record};
 use std::collections::HashMap;
 
@@ -6,6 +7,7 @@ use std::collections::HashMap;
 pub(super) struct Tasks {
     pub dirty: bool,
     pub(super) tab: u8,
+    overview: throughput::Overview,
     history: Vec<Record>,
     count: usize,
     page: usize,
@@ -80,6 +82,7 @@ impl Library {
         if let Err(e) = self.batch.stop(&self.db) {
             self.error = e.to_string();
         }
+        self.pause_schedule("已手动停止采集");
         self.status = self.batch.summary();
         self.tasks.dirty = true;
         self.redraw.refresh_due = true;
@@ -185,12 +188,24 @@ impl Library {
                     (2, "失败"),
                     (3, "采集历史"),
                     (4, "采集质量"),
+                    (5, "采集统计"),
                 ],
             )
             .line();
             if self.tasks.tab != before {
                 self.tasks.page = 0;
                 self.tasks.dirty = true;
+            }
+            if self.tasks.tab == 5 {
+                let active = self.batch.active().map_or(0, |i| i.attempt);
+                self.tasks.overview.show(
+                    ui,
+                    &self.db,
+                    uid,
+                    active,
+                    std::mem::take(&mut self.tasks.dirty),
+                );
+                return;
             }
             if self.tasks.dirty {
                 self.tasks.dirty = false;

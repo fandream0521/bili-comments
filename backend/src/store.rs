@@ -4,15 +4,18 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 pub mod audit;
 mod delivery;
+mod directory;
 mod knowledge;
 pub mod maintenance;
 pub(crate) mod paging;
 pub mod policy;
 pub mod replies;
 pub mod roles;
+pub mod schedule;
 mod sentiment;
 pub mod stats;
 pub mod tasks;
+pub mod throughput;
 #[cfg(test)]
 mod volume;
 
@@ -59,8 +62,8 @@ impl<'a> CommentQuery<'a> {
         } else if self.text.is_empty() {
             "?3=''"
         } else {
-            "(?3='' OR instr(c.body,?3)>0 OR instr(v.title,?3)>0 OR instr(c.name,?3)>0
-              OR c.id=?3 OR c.root=?3 OR c.bv=?3)"
+            "(instr(c.body,?3)>0 OR instr(c.name,?3)>0 OR c.id=?3 OR c.root=?3
+              OR c.bv IN (SELECT bv FROM videos WHERE bv=?3 OR instr(title,?3)>0))"
         };
         let columns = if headers {
             "c.rowid,c.bv,c.id,c.root,c.time,c.likes"
@@ -154,41 +157,6 @@ impl Store {
     #[cfg(test)]
     pub fn users(&self) -> Result<Vec<User>> {
         self.users_in("", "", "")
-    }
-    pub fn users_in(&self, bv: &str, from: &str, to: &str) -> Result<Vec<User>> {
-        // A single-video ranking still reports all videos in the period.
-        let videos = if bv.is_empty() {
-            "count(DISTINCT c.bv)"
-        } else {
-            "(SELECT count(DISTINCT b.bv) FROM comments b WHERE b.uid=c.uid
-                      AND (?2='' OR (b.time>=?2 AND b.time<?3)))"
-        };
-        let scope = if bv.is_empty() { "?1=''" } else { "c.bv=?1" };
-        let mut stmt = self.0.prepare_cached(&format!(
-            "SELECT c.uid,
-                    coalesce((SELECT name FROM comments
-                              WHERE uid=c.uid AND trim(name)<>''
-                              ORDER BY time DESC, rowid DESC LIMIT 1), '未命名用户'),
-                    count(*), {videos}, count(*) FILTER(WHERE root=''),
-                    sum(likes), coalesce(min(nullif(time,'')),''), max(time)
-             FROM comments c
-             WHERE uid<>'' AND uid<>'0' AND uid NOT GLOB '*[^0-9]*'
-               AND {scope} AND (?2='' OR (c.time>=?2 AND c.time<?3))
-             GROUP BY uid",
-        ))?;
-        let users = stmt.query_map([bv, from, to], |r| {
-            Ok(User {
-                uid: r.get(0)?,
-                name: r.get(1)?,
-                total: r.get(2)?,
-                videos: r.get(3)?,
-                roots: r.get(4)?,
-                likes: r.get(5)?,
-                first: r.get(6)?,
-                last: r.get(7)?,
-            })
-        })?;
-        Ok(users.collect::<rusqlite::Result<_>>()?)
     }
     pub fn author(&self, bv: &str, id: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;

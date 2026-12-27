@@ -87,7 +87,39 @@ fn volume(paged: bool) -> Result<()> {
         )?;
         let changed = timed("refresh", || load(&db, 0, 0))?;
         assert_eq!(changed.feed.groups[0].key.1, "1");
+        for (label, text, expected) in [
+            ("keyword first", "唯一关键字", 100),
+            ("other", "不存在", 0),
+            ("keyword repeat", "唯一关键字", 100),
+        ] {
+            let scope = Scope {
+                text: text.into(),
+                ..Default::default()
+            };
+            let window = timed(label, || wait(pager.request(&db, scope, 0, 0)))?;
+            assert_eq!(window.total, expected);
+        }
         drop(pager);
+        use crate::services::users::{FilterPage, Pager as Directory};
+        let mut directory = Directory::default();
+        for (label, page, count) in [
+            ("users first", 0, 30),
+            ("users second", 1, 30),
+            ("users last", 3333, 10),
+        ] {
+            let q = FilterPage {
+                page,
+                ..Default::default()
+            };
+            let result = timed(label, || wait(directory.request(&db, q)))?;
+            assert_eq!(result.rows.len(), count);
+            assert_eq!(result.page, page);
+            assert_eq!(
+                (result.total, result.matched, result.cross),
+                (100000, 100000, 100000)
+            );
+        }
+        drop(directory);
         let (snapshot, reader_path) = db.capture_snapshot("BV0000000000", Some("42"), false)?;
         assert!(snapshot.existing.is_empty());
         let reader = Store::reader(&reader_path.unwrap())?;
@@ -169,4 +201,15 @@ fn volume(paged: bool) -> Result<()> {
     drop(db);
     std::fs::remove_file(path)?;
     Ok(())
+}
+
+fn wait<T: Send + 'static>(task: crate::services::tasks::Task<T>) -> Result<T> {
+    let start = Instant::now();
+    loop {
+        if let Some(result) = task.poll() {
+            return result;
+        }
+        ensure!(start.elapsed().as_secs() < 120, "后台查询超时");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }

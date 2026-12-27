@@ -57,3 +57,11 @@ cargo build -p bili-comments --release --locked --offline
 常规测试使用内存库、临时文件、模拟服务和离屏渲染。需要联网、指定样本或大规模数据的测试保留单独的运行入口。`cargo --offline` 仅限制 Cargo 解析依赖时的联网行为。
 
 历史开发计划引用的 src/ui 现位于 frontend/src/ui，原 src 下的业务模块位于 backend/src。新文件位置以本页和实际源码为准。
+
+### 用户、搜索和采集管理
+
+- [查询工作线程](../backend/src/services/tasks.rs) 供评论与用户分页分别使用。文件库各自保持独立的只读连接，后续请求通过代号和 SQLite 进度回调中断旧查询。数据版本变化时丢弃结果，查询之间不持有事务。
+- [用户目录](../backend/src/store/directory.rs) 按视频和日期范围建立连接私有的临时聚合表，按默认顺序插入。可复用的汇总表保存各分类人数，其他排序按所选字段、总数、最后发言和数字 UID 确定顺序。每次只返回一页。昵称在建表时做 Unicode 小写转换。
+- [评论查询](../backend/src/services/comments/pager.rs) 按完整筛选范围缓存至多八份排序索引。更换条件后仅保留最多 4096 条匹配行的小结果集。计数按视频和日期复用，标题和 BV 通过视频表判断，正文保留区分大小写的子串匹配。
+- [定时设置](../backend/src/store/schedule.rs) 使用已有 preferences 表，按身份隔离。桌面端按单调时钟检查，触发前复核身份、设置、队列、完整复查断点和访问限制。通过原有 Batch 执行，增量方式仅对本轮预算生效。统计依据 task_history 与 snapshots，排除正在执行的临时暂停记录。
+- [空间管理](../backend/src/services/storage.rs) 仅统计应用使用的文件及相关目录直接包含的文件。压缩独立打开既有 SQLite 文件，在 VACUUM 前后执行完整性检查。前端在作业运行期间显示独立进度界面，完成后刷新评论和用户视图。

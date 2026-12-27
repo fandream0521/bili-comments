@@ -289,3 +289,27 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 }
+
+impl Store {
+    pub(crate) fn page_usage(&self) -> Result<(u64, u64)> {
+        let (size,pages,free):(u64,u64,u64)=self.0.query_row(
+            "SELECT page_size,page_count,freelist_count FROM pragma_page_size(),pragma_page_count(),pragma_freelist_count()",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        Ok((pages * size, free * size))
+    }
+    pub(crate) fn compact(
+        path: &Path,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let db = Self(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?);
+        db.interrupt_when(move || stop.load(std::sync::atomic::Ordering::Relaxed));
+        db.integrity()?;
+        db.0.execute_batch("VACUUM")?;
+        db.0.progress_handler(0, None::<fn() -> bool>);
+        db.0.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        db.integrity()
+    }
+}

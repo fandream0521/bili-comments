@@ -1,9 +1,11 @@
 use super::*;
 use anyhow::{Result, ensure};
-use std::path::Path;
+use backend::services::storage::{Compaction, Usage};
 
 #[derive(Default)]
 pub(super) struct Data {
+    usage: Usage,
+    compact: Option<Compaction>,
     restore_v2: bool,
     video: bool,
     target: String,
@@ -18,6 +20,9 @@ pub(super) struct Data {
     latest: Option<store::audit::Metrics>,
 }
 impl Data {
+    pub fn confirming(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn reset(&mut self) {
         self.restore_v2 = false;
         self.pending = None;
@@ -32,16 +37,50 @@ enum Action {
     Export,
     Import(String),
     Remove(bool, String),
-    Cache,
+    Cache(bool),
+    Compact,
 }
 fn options(files: Vec<String>) -> Vec<(String, String)> {
     files.into_iter().map(|name| (name.clone(), name)).collect()
 }
-fn size(file: &Path) -> String {
-    let n = std::fs::metadata(file).map_or(0, |m| m.len());
-    format!("{:.2} MiB", n as f64 / (1024. * 1024.))
+fn size(n: u64) -> String {
+    format!("{:.2} MiB", n as f64 / 1048576.)
 }
 impl Library {
+    pub(super) fn compacting(&mut self, ui: &mut Ui<'_>) -> bool {
+        let Some(job) = &self.data.compact else {
+            return false;
+        };
+        if let Some(result) = job.poll() {
+            self.data.compact = None;
+            self.data.loaded = false;
+            self.data.notice = match result {
+                Ok(()) => "数据库压缩完成，完整性检查通过".into(),
+                Err(e) => format!("压缩或校验未完成 · {e}"),
+            };
+            self.users.dirty = true;
+            if let Err(e) = self.refresh() {
+                self.error = e.to_string();
+            }
+            return false;
+        }
+        ui.column()
+            .fill()
+            .items_center()
+            .justify_center()
+            .gap(14)
+            .children(|ui| {
+                ui.spinner();
+                ui.heading("正在检查并压缩数据库");
+                ui.text("请保持程序开启。压缩提交后会再次校验数据。")
+                    .muted();
+                if ui.button("请求取消").outline().clicked() {
+                    job.cancel();
+                }
+            });
+        ui.request_repaint_after(Duration::from_millis(100));
+        true
+    }
     fn data_action(&mut self, action: Action) -> Result<String> {
         ensure!(!self.maintenance_busy(), "请先等待后台任务完成或停止任务");
         let message = match action {
@@ -49,8 +88,17 @@ impl Library {
                 self.db.integrity()?;
                 return Ok("数据库完整性检查通过".into());
             }
-            Action::Cache => {
-                self.images.clear()?;
+            Action::Compact => {
+                self.users.suspend();
+                self.comments_view.pager = Default::default();
+                self.data.compact = Some(self.storage.compact());
+                return Ok(String::new());
+            }
+            Action::Cache(keep_recent) => {
+                self.images.clear(keep_recent)?;
+                if keep_recent {
+                    return Ok("已按下载顺序保留最近 32 MiB 图片".into());
+                }
                 return Ok("图片缓存已清理".into());
             }
             Action::Backup => {
@@ -94,6 +142,8 @@ impl Library {
         self.status.clear();
         self.comments_view.selected = None;
         self.comments_view.export = None;
+        self.load_schedule()?;
+        self.pause_schedule("本地数据已变更，请重新核对目标");
         self.load_videos()?;
         self.comments_view.filters.bv = self
             .catalog
@@ -107,6 +157,7 @@ impl Library {
     fn refresh_data(&mut self) -> Result<()> {
         let d = &mut self.data;
         d.loaded = true;
+        d.usage = self.storage.usage(&self.db)?;
         if self.nav.tab == 4 {
             d.log = self.db.diagnostics()?;
             d.latest = self.db.latest_metrics(
@@ -134,7 +185,7 @@ impl Library {
         let mut action = None;
         let d = &mut self.data;
         let db = self.storage.database();
-        let cache = self.storage.images();
+
         ui.column().p(20).w_fill().gap(12).bg(t.surface).bordered().rounded(12).children(|ui| {
             ui.row().w_fill().items_center().gap(12).children(|ui| {
                 ui.heading(if self.nav.tab == 4 { "运行诊断" } else { "本地数据" });
@@ -147,7 +198,7 @@ impl Library {
                     ui.copy_text(db.parent().unwrap().display().to_string());
                 }
             });
-            ui.text(format!("{}   ·   主文件 {}   ·   图片缓存 {}", db.display(), size(&db), size(&cache)))
+            ui.text(format!("{}   ·   主文件 {}   ·   图片缓存 {}", db.display(), size(d.usage.main), size(d.usage.images)))
                 .selectable()
                 .w_fill()
                 .text_sm()
@@ -189,6 +240,11 @@ impl Library {
                 }
                 return;
             }
+            let space=&d.usage;
+            ui.text(format!("数据库页 {}   ·   空闲页 {}   ·   写入日志 {}",size(space.pages),size(space.free),size(space.wal))).text_sm().w_fill();
+            ui.text(format!("备份 {}   ·   CSV 导出 {}   ·   交换文件 {}",size(space.backups),size(space.exports),size(space.exchange))).text_sm().w_fill();
+            ui.progress(1.-space.free as f64/space.pages.max(1) as f64).w_fill();
+            ui.text("进度条表示数据库已用页比例。空闲页可以复用，压缩可回收部分磁盘空间。").text_sm().muted().w_fill();
             if busy {
                 ui.text("请等待采集、检查、登录、审核或分析结束后再管理数据。").muted();
             }
@@ -206,11 +262,13 @@ impl Library {
                         "将删除{} {id} 的本地评论及相关版本，清除受影响视频的断点。不会删除站内内容，重新同步可能再次收录。",
                         if *video { "视频" } else { "UID" }
                     ),
-                    Action::Cache => "将清空图片缓存，查看图片时会重新加载。".into(),
+                    Action::Compact=>"将检查并压缩评论库，期间暂停其他操作。请先自行备份并预留约两倍数据库大小的可用空间。".into(),
+                    Action::Cache(true)=>"仅保留最近下载的 32 MiB 图片，旧图可重新加载。".into(),
+                    Action::Cache(false) => "将清空图片缓存，查看图片时会重新加载。".into(),
                     _ => String::new(),
                 };
                 ui.text(prompt).text_color(t.danger).w_fill();
-                if !matches!(confirm, Action::Cache) {
+                if !matches!(confirm, Action::Cache(_)|Action::Compact) {
                     ui.text("操作前将自动备份。备份失败时将取消操作。").muted();
                 }
                 ui.row().w_fill().gap(12).children(|ui| {
@@ -230,8 +288,10 @@ impl Library {
                 if ui.button("检查完整性").outline().disabled(busy).clicked() {
                     action = Some(Action::Check);
                 }
+                if ui.button("压缩数据库").outline().disabled(busy).clicked(){d.pending=Some(Action::Compact);}
+                if ui.button("保留最近 32 MiB").ghost().disabled(busy).clicked(){d.pending=Some(Action::Cache(true));}
                 if ui.button("清空图片缓存").ghost().disabled(busy).clicked() {
-                    d.pending = Some(Action::Cache);
+                    d.pending = Some(Action::Cache(false));
                 }
             });
             ui.text("备份含评论、UID、任务、分类、知识、角色和草稿。默认只恢复评论及采集记录，关联分类需复核。恢复后回复模拟暂停。")
@@ -284,6 +344,7 @@ impl Library {
         if let Some(action) = action {
             self.data.loaded = false;
             self.data.notice.clear();
+            ui.request_repaint_after(Duration::ZERO);
             match self.data_action(action) {
                 Ok(s) => self.data.notice = s,
                 Err(e) => self.error = e.to_string(),

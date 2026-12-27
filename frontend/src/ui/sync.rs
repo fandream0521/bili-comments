@@ -91,6 +91,15 @@ impl Library {
                     .map(|a| a.identity.uid.clone()),
             )?;
             if index != self.batch.index || !self.batch.running() {
+                if !self.batch.running()
+                    && self
+                        .batch
+                        .items
+                        .iter()
+                        .any(|i| i.state != backend::batch::State::Finished)
+                {
+                    self.pause_schedule("采集失败或暂停，请手动检查队列");
+                }
                 self.reload_queue()?;
                 self.tasks.dirty = true;
                 self.redraw.refresh_due = true;
