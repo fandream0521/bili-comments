@@ -13,6 +13,14 @@ fn timed<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
 #[test]
 #[ignore = "磁盘压力测试，在临时目录生成百万条合成评论"]
 fn million_comments() -> Result<()> {
+    volume(false)
+}
+#[test]
+#[ignore = "在本机临时库验证百万条评论分页与增量刷新"]
+fn million_paged() -> Result<()> {
+    volume(true)
+}
+fn volume(paged: bool) -> Result<()> {
     let path = std::env::temp_dir().join(format!(
         "bili-bench-{}-{}.db",
         std::process::id(),
@@ -43,6 +51,62 @@ fn million_comments() -> Result<()> {
     drop(db);
     println!("db bytes: {}", std::fs::metadata(&path)?.len());
     db = timed("reopen", || Store::open(&path))?;
+    if paged {
+        use crate::services::comments::{Pager, Scope};
+        let mut pager = Pager::default();
+        let mut load = |db: &Store, order, page| {
+            let task = pager.request(db, Scope::default(), order, page);
+            let start = Instant::now();
+            loop {
+                if let Some(r) = task.poll() {
+                    break r;
+                }
+                ensure!(start.elapsed().as_secs() < 120, "分页查询超时");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        for (label, order, index) in [
+            ("first", 0, 0),
+            ("second", 0, 1),
+            ("last", 0, 9999),
+            ("latest", 1, 0),
+            ("replies", 2, 0),
+        ] {
+            let page = timed(label, || load(&db, order, index))?;
+            assert_eq!(page.feed.page, index);
+            assert_eq!(page.feed.groups.len(), 20);
+            assert_eq!(page.rows.len(), 100);
+            assert_eq!(page.sample.len(), 100);
+            assert_eq!(page.total, 1000000);
+            assert_eq!(page.discussions, 200000);
+            assert_eq!(page.participants, 100000);
+        }
+        db.0.execute(
+            "UPDATE comments SET likes=9999 WHERE bv='BV0000000000' AND id='1'",
+            [],
+        )?;
+        let changed = timed("refresh", || load(&db, 0, 0))?;
+        assert_eq!(changed.feed.groups[0].key.1, "1");
+        drop(pager);
+        let (snapshot, reader_path) = db.capture_snapshot("BV0000000000", Some("42"), false)?;
+        assert!(snapshot.existing.is_empty());
+        let reader = Store::reader(&reader_path.unwrap())?;
+        assert_eq!(
+            reader
+                .known_on_page("BV0000000000", &["1", "2", "10000", "10001", "9999999"])?
+                .len(),
+            3
+        );
+        drop(reader);
+        drop(db);
+        for _ in 0..100 {
+            if std::fs::remove_file(&path).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        anyhow::bail!("测试库未释放");
+    }
     let bv = "BV0000000000";
     let all = Query {
         bv: "",

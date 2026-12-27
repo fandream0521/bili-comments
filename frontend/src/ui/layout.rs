@@ -275,6 +275,8 @@ impl Library {
         };
         let total = v.and_then(|v| v.total);
         let gate = v.is_some_and(|v| v.gate);
+        let unavailable = self.comments_view.query_failed
+            || (self.comments_view.pending.is_some() && self.comments_view.rows.is_empty());
         ui.column().w_fill().gap(8).children(|ui| {
             ui.row().w_fill().gap(12).items_center().children(|ui| {
                 ui.column().w_fill().gap(8).children(|ui| {
@@ -290,6 +292,15 @@ impl Library {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         let (roots, replies) = self.comments_view.counts;
                         ui.icon(Icon::Database).size(15).text_color(t.accent);
+                        if unavailable {
+                            ui.text(if self.comments_view.query_failed {
+                                "本地统计暂不可用"
+                            } else {
+                                "正在核对本地统计"
+                            })
+                            .muted();
+                            return;
+                        }
                         ui.text(format!("已保存 {} 条", roots + replies))
                             .font_semibold()
                             .text_color(t.accent);
@@ -304,8 +315,12 @@ impl Library {
             });
             ui.row().w_fill().items_center().gap(12).children(|ui| {
                 if ui
-                    .button(format!("{} 位参与用户", self.comments_view.participants))
-                    .disabled(self.comments_view.filters.range.is_some())
+                    .button(if unavailable {
+                        "参与用户".to_owned()
+                    } else {
+                        format!("{} 位参与用户", self.comments_view.participants)
+                    })
+                    .disabled(unavailable || self.comments_view.filters.range.is_some())
                     .icon(Icon::Users)
                     .small()
                     .link()
@@ -349,7 +364,7 @@ impl Library {
                 .catalog
                 .pending_videos
                 .contains(&self.comments_view.filters.bv);
-            let gap = total.unwrap_or_default()
+            let gap = total.filter(|_| !unavailable).unwrap_or_default()
                 - self.comments_view.counts.0
                 - self.comments_view.counts.1;
             if self.batch.running() || gate || pending || gap > 0 || !self.status.is_empty() {

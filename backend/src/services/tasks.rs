@@ -10,6 +10,10 @@ impl<T: Send + 'static> Task<T> {
             Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("后台处理意外结束"))),
         }
     }
+    pub(crate) fn channel() -> (Sender<Result<T>>, Self) {
+        let (tx, rx) = mpsc::channel();
+        (tx, Self(rx))
+    }
     pub fn ready(value: Result<T>) -> Self {
         let (tx, rx) = mpsc::channel();
         let _ = tx.send(value);

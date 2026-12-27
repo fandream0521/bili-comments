@@ -1,0 +1,136 @@
+use super::*;
+use anyhow::Result;
+use std::time::Instant;
+
+fn settle(app: &mut Library) -> Result<()> {
+    let begin = Instant::now();
+    while app.comments_view.pending.is_some() {
+        app.poll_comments()?;
+        anyhow::ensure!(begin.elapsed().as_secs() < 10, "评论加载超时");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+#[test]
+fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "feed-ui-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root)?;
+    let mut db = Store::open(root.join("test.db"))?;
+    let bv = "BV0000000001";
+    let mut rows = vec![];
+    for i in 1..=51 {
+        let id = (i * 10).to_string();
+        for j in 0..3 {
+            let parent = if j == 0 {
+                String::new()
+            } else {
+                (i * 10 + j - 1).to_string()
+            };
+            let name = ["望远镜", "夜行者", "星图"][j];
+            let body = [
+                "这段画面在哪里拍的？",
+                "看起来像是山顶的观景台。",
+                "视频简介里有路线。",
+            ][j];
+            rows.push(serde_json::json!({
+                "id": (i*10+j).to_string(), "name": name, "uid": (42+j).to_string(),
+                "body": format!("{body} 第 {i} 组"), "root": if j==0 {""} else {&id},
+                "parent":parent,"time":"2026-12-25 11:20","likes":i
+            }));
+        }
+    }
+    let page: store::Page = serde_json::from_value(
+        serde_json::json!({"bv":bv,"title":"在城市边缘看星空","total":153,"gate":false,"rows":rows}),
+    )?;
+    db.merge(&page, &mut Default::default())?;
+    let icon = cpui::Bitmap::from_png(include_bytes!("../../../assets/icon.png"))?;
+    let mut app = Library::new(db, Storage::under(&root), icon)?;
+    for uid in ["42", "43", "44", ""] {
+        app.comments_view.filters.uid = uid.into();
+        app.apply();
+    }
+    settle(&mut app)?;
+    assert_eq!(app.comments_view.rows.len(), 60);
+    assert_eq!(app.comments_view.sample.len(), 100);
+    assert_eq!(app.comments_view.total, 153);
+    app.comments_view.feed.folds.all(false);
+    app.change_page(1);
+    settle(&mut app)?;
+    let key = app.comments_view.feed.groups[0].key.clone();
+    assert_eq!(app.comments_view.feed.folds.visible(&key, 2), 0);
+    app.comments_view.feed.folds.all(true);
+    app.comments_view.selected = Some(app.comments_view.feed.groups[0].replies[1]);
+    app.comments_view.show_detail = true;
+    let focus = app.comments_view.selected_key();
+    app.follow(Link::Evidence(bv.into(), "112".into(), "110".into()))?;
+    settle(&mut app)?;
+    assert_eq!(app.comments_view.rows.len(), 3);
+    assert_eq!(app.comments_view.selected_key().unwrap().1, "112");
+    assert_eq!(app.comments_view.parent.as_ref().unwrap().item.id, "111");
+    app.back()?;
+    settle(&mut app)?;
+    assert_eq!(app.comments_view.feed.page, 1);
+    assert_eq!(app.comments_view.selected_key(), focus);
+    assert!(app.comments_view.show_detail);
+    app.comments_view.show_detail = false;
+    let hit = backend::search::Hit {
+        bv: bv.into(),
+        title: page.title.clone(),
+        ..Default::default()
+    };
+    app.db.enqueue(None, std::slice::from_ref(&hit))?;
+    app.db
+        .end_attempt(app.db.begin_attempt(None, &hit)?, "失败", "加载超时")?;
+    app.reload_queue()?;
+    for screen in [Screen::Comments, Screen::Tasks] {
+        app.switch_screen(screen);
+        for (dark, w, h) in [
+            (true, 900, 575),
+            (false, 1240, 780),
+            (true, 1240, 780),
+            (false, 900, 575),
+        ] {
+            let mut target = cpui::Offscreen::new(w as f32, h as f32, 1.)?;
+            let mut ctx = cpui::Context::new(theme(dark));
+            for _ in 0..3 {
+                ctx.frame(&mut target, &mut app);
+            }
+            assert!(app.error.is_empty(), "{}", app.error);
+            if let Some(dir) = std::env::var_os("FEED_RENDER")
+                && dark == (w == 900)
+            {
+                let pixels: Vec<_> = target
+                    .snapshot()
+                    .pixels
+                    .iter()
+                    .flat_map(|p| {
+                        let [_, r, g, b] = p.to_be_bytes();
+                        [r, g, b]
+                    })
+                    .collect();
+                image::save_buffer(
+                    PathBuf::from(dir).join(format!("{screen:?}-{w}.png")),
+                    &pixels,
+                    w,
+                    h,
+                    image::ColorType::Rgb8,
+                )?;
+            }
+        }
+    }
+    drop(app);
+    for _ in 0..100 {
+        if std::fs::remove_dir_all(&root).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    anyhow::bail!("临时库未释放")
+}

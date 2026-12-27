@@ -17,6 +17,11 @@ pub struct Record {
     pub note: String,
 }
 
+impl Record {
+    pub fn retryable(&self) -> bool {
+        self.state == "失败" && !self.note.contains("登录") && !self.note.contains("身份核验")
+    }
+}
 impl Store {
     pub fn video_info(&self) -> Result<std::collections::HashMap<String, VideoInfo>> {
         let mut q = self.0.prepare_cached(

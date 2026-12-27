@@ -3,6 +3,11 @@ use super::*;
 impl Library {
     // Clear every view which can retain account-scoped data or old background results.
     pub(super) fn reset_scoped_views(&mut self) {
+        self.comments_view.pager = Default::default();
+        self.comments_view.pending = None;
+        self.comments_view.exporting = None;
+        self.comments_view.export = None;
+        self.comments_view.focus = None;
         self.nav.trail.clear();
         self.nav.link = None;
         self.kb = Default::default();
@@ -23,11 +28,13 @@ impl Library {
         self.reset_scoped_views();
         self.data.reset();
         self.load_videos()?;
+        self.refresh()?;
         stop?;
         Ok(interrupted)
     }
     pub(super) fn maintenance_busy(&self) -> bool {
-        self.batch.running()
+        self.comments_view.exporting.is_some()
+            || self.batch.running()
             || self.stats.busy()
             || self.kb.busy()
             || self.trends.busy()
@@ -39,6 +46,9 @@ impl Library {
         self.images.begin();
         self.stats.poll();
         self.poll_login();
+        if let Err(e) = self.poll_comments() {
+            self.error = e.to_string();
+        }
         self.kb.tick(ui, &mut self.db);
         self.trends.poll(&mut self.db, &self.report);
         if let Err(e) = self.poll() {

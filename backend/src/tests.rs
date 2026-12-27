@@ -1118,3 +1118,40 @@ fn exact_thread_keeps_scope_and_ignores_matching_text() -> anyhow::Result<()> {
     assert_eq!(db.participants("", "2026-12-25", "2026-12-26")?, 2);
     Ok(())
 }
+
+#[test]
+fn retry_only_latest_failed_queue_for_active_account() -> anyhow::Result<()> {
+    use crate::search::Hit;
+    let db = Store::open(":memory:")?;
+    let hits: Vec<_> = (0..38)
+        .map(|i| Hit {
+            bv: format!("BV{i:010}"),
+            ..Default::default()
+        })
+        .collect();
+    db.enqueue(Some("42"), &hits)?;
+    for (i, h) in hits.iter().enumerate() {
+        for account in [Some("42"), None] {
+            let id = db.begin_attempt(account, h)?;
+            db.end_attempt(
+                id,
+                "失败",
+                if i == 0 {
+                    "登录已失效"
+                } else {
+                    "加载超时"
+                },
+            )?;
+        }
+    }
+    let id = db.begin_attempt(Some("42"), &hits[1])?;
+    db.end_attempt(id, "已暂停", "已保存进度")?;
+    db.dequeue(Some("42"), &hits[2].bv)?;
+    let id = db.begin_attempt(Some("42"), &hits[3])?;
+    db.end_attempt(id, "已完成", "成功")?;
+    let (_, queued) = db.history_page(Some("42"), 0, 0, 0)?;
+    assert_eq!(queued.len(), 36);
+    assert_eq!(queued.iter().filter(|r| r.retryable()).count(), 34);
+    assert!(db.history_page(None, 0, 0, 0)?.1.is_empty());
+    Ok(())
+}

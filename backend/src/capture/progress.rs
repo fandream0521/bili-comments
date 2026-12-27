@@ -14,7 +14,22 @@ impl Scan {
             known_run: 0,
         }
     }
+    // Query only incoming IDs. Keep newly admitted IDs locally too, since
+    // the UI may not have committed a previous page yet.
+    pub fn lookup(&mut self, db: &crate::store::Store, page: &Page) -> anyhow::Result<()> {
+        let ids: Vec<_> = page
+            .rows
+            .iter()
+            .map(|r| r.id.as_str())
+            .filter(|id| !self.existing.contains(*id))
+            .collect();
+        self.existing.extend(db.known_on_page(&page.bv, &ids)?);
+        Ok(())
+    }
     pub fn admit(&mut self, page: &mut Page, remaining: &mut usize) {
+        if !page.latest || page.gate {
+            self.known_run = 0;
+        }
         // Admit roots first so a truncated batch cannot orphan newly discovered replies.
         page.rows.sort_by_key(|c| !c.root.is_empty());
         page.rows.retain(|c| {
@@ -27,7 +42,7 @@ impl Scan {
                 self.existing.insert(c.id.clone());
             }
             if c.root.is_empty() && self.roots.insert(c.id.clone()) {
-                if !page.latest || !known {
+                if !page.latest || page.gate || !known {
                     self.known_run = 0;
                 } else if !c.media.tags.iter().any(|t| t == "置顶") {
                     self.known_run += 1;
@@ -220,6 +235,32 @@ mod tests {
         assert!(!progress.gaps());
         assert_eq!(p.checkpoint.changes["1"], 1);
     }
+    #[test]
+    fn page_lookup_is_scoped_and_inflight_ids_are_free() -> anyhow::Result<()> {
+        let mut db = Store::open(":memory:")?;
+        let mut prior = page(1);
+        prior.rows.truncate(1);
+        db.save(&prior)?;
+        let mut elsewhere = page(1);
+        elsewhere.bv = "BV0000000002".into();
+        db.save(&elsewhere)?;
+        let mut p = page(1);
+        let mut scan = Scan::new(Default::default());
+        scan.lookup(&db, &p)?;
+        let mut left = 2;
+        scan.admit(&mut p, &mut left);
+        assert_eq!(left, 1);
+        scan.lookup(&db, &p)?;
+        scan.admit(&mut p, &mut left);
+        assert_eq!(left, 1);
+        scan.known_run = 20;
+        p.rows.clear();
+        p.latest = false;
+        scan.admit(&mut p, &mut left);
+        assert_eq!(scan.known_run, 0);
+        Ok(())
+    }
+
     #[test]
     fn incremental_needs_latest_and_twenty_distinct_known_roots() {
         let mut p = page(0);

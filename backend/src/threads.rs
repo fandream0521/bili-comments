@@ -80,6 +80,12 @@ impl Feed {
         self.folds.controls = Some((open, close));
         (open, close)
     }
+    pub fn restore_display(&mut self, old: &mut Feed) {
+        self.folds = std::mem::take(&mut old.folds);
+        self.folds.controls = None;
+        self.full_text = std::mem::take(&mut old.full_text);
+        self.epoch = old.epoch;
+    }
     pub fn reset(&mut self) {
         self.page = 0;
         self.epoch = self.epoch.wrapping_add(1);
@@ -157,12 +163,22 @@ impl Feed {
     pub fn sort(&mut self, rows: &[Row]) {
         self.groups.sort_by_key(|t| {
             let c = &rows[t.lead()].item;
-            let score = match self.order {
-                1 => 0,
-                2 => t.replies.len() as i64,
-                _ => c.likes.saturating_add(t.replies.len() as i64),
-            };
-            Reverse((score, c.time.as_str(), c.id.as_str()))
+            rank(self.order, t.replies.len(), c.likes, &c.time, &c.id)
         });
     }
+}
+
+pub(crate) fn rank<'a>(
+    order: u8,
+    replies: usize,
+    likes: i64,
+    time: &'a str,
+    id: &'a str,
+) -> Reverse<(i64, &'a str, &'a str)> {
+    let score = match order {
+        1 => 0,
+        2 => replies as i64,
+        _ => likes.saturating_add(replies as i64),
+    };
+    Reverse((score, time, id))
 }

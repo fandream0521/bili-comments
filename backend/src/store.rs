@@ -6,6 +6,7 @@ pub mod audit;
 mod delivery;
 mod knowledge;
 pub mod maintenance;
+pub(crate) mod paging;
 pub mod policy;
 pub mod replies;
 pub mod roles;
@@ -25,6 +26,60 @@ pub struct CommentQuery<'a> {
     pub source: &'a str,
     pub thread: bool,
 }
+
+impl<'a> CommentQuery<'a> {
+    fn values(&self) -> [&'a str; 6] {
+        [
+            self.bv,
+            self.uid,
+            self.text,
+            self.from,
+            self.to,
+            self.source,
+        ]
+    }
+    fn sql(&self, headers: bool) -> String {
+        // Bind every user value. Separate exact matches so SQLite can use
+        // (bv,id), (bv,root) and the author index instead of scanning bodies.
+        let video = if self.bv.is_empty() {
+            "?1=''"
+        } else {
+            "c.bv=?1"
+        };
+        let author = if self.uid.is_empty() {
+            "?2=''"
+        } else {
+            "c.uid=?2"
+        };
+        let search = if self.thread && !self.bv.is_empty() {
+            "c.rowid IN (SELECT rowid FROM comments WHERE bv=?1 AND id=?3
+              UNION ALL SELECT rowid FROM comments WHERE bv=?1 AND root=?3)"
+        } else if self.thread {
+            "(c.id=?3 OR c.root=?3)"
+        } else if self.text.is_empty() {
+            "?3=''"
+        } else {
+            "(?3='' OR instr(c.body,?3)>0 OR instr(v.title,?3)>0 OR instr(c.name,?3)>0
+              OR c.id=?3 OR c.root=?3 OR c.bv=?3)"
+        };
+        let columns = if headers {
+            "c.rowid,c.bv,c.id,c.root,c.time,c.likes"
+        } else {
+            COMMENT_COLUMNS
+        };
+        let media = if headers { "" } else { MEDIA_JOIN };
+        format!("SELECT {columns} FROM comments c JOIN videos v ON c.bv=v.bv {media}
+             WHERE {video} AND {author} AND {search}
+               AND (?4='' OR (c.time>=?4 AND c.time<?5))
+               AND (?6='' OR (?6='未记录来源' AND NOT EXISTS(
+                   SELECT 1 FROM observations o WHERE o.bv=c.bv AND o.id=c.id))
+                 OR EXISTS(SELECT 1 FROM observations o WHERE o.bv=c.bv AND o.id=c.id AND o.source=?6))
+             ORDER BY c.rowid DESC")
+    }
+}
+const COMMENT_COLUMNS: &str =
+    "c.bv,v.title,c.id,c.uid,c.name,c.body,c.root,c.parent,c.time,c.likes,m.media";
+const MEDIA_JOIN: &str = "LEFT JOIN comment_media m ON m.bv=c.bv AND m.id=c.id";
 
 pub type Threads = std::collections::HashMap<String, usize>;
 
@@ -375,35 +430,8 @@ impl Store {
     }
 
     pub(crate) fn matching_comments(&self, q: &CommentQuery<'_>) -> Result<Vec<Row>> {
-        // Bind every user value. Separate exact matches so SQLite can use
-        // (bv,id), (bv,root) and the author index instead of scanning bodies.
-        let video = if q.bv.is_empty() { "?1=''" } else { "c.bv=?1" };
-        let author = if q.uid.is_empty() {
-            "?2=''"
-        } else {
-            "c.uid=?2"
-        };
-        let search = if q.thread && !q.bv.is_empty() {
-            "c.rowid IN (SELECT rowid FROM comments WHERE bv=?1 AND id=?3
-              UNION ALL SELECT rowid FROM comments WHERE bv=?1 AND root=?3)"
-        } else if q.thread {
-            "(c.id=?3 OR c.root=?3)"
-        } else {
-            "(?3='' OR instr(c.body,?3)>0 OR instr(v.title,?3)>0 OR instr(c.name,?3)>0
-              OR c.id=?3 OR c.root=?3 OR c.bv=?3)"
-        };
-        let mut stmt = self.0.prepare_cached(&format!(
-            "SELECT c.bv,v.title,c.id,c.uid,c.name,c.body,c.root,c.parent,c.time,c.likes,m.media
-             FROM comments c JOIN videos v ON c.bv=v.bv
-             LEFT JOIN comment_media m ON m.bv=c.bv AND m.id=c.id
-             WHERE {video} AND {author} AND {search}
-               AND (?4='' OR (c.time>=?4 AND c.time<?5))
-               AND (?6='' OR (?6='未记录来源' AND NOT EXISTS(
-                   SELECT 1 FROM observations o WHERE o.bv=c.bv AND o.id=c.id))
-                 OR EXISTS(SELECT 1 FROM observations o WHERE o.bv=c.bv AND o.id=c.id AND o.source=?6))
-             ORDER BY c.rowid DESC"
-        ))?;
-        let rows = stmt.query_map([q.bv, q.uid, q.text, q.from, q.to, q.source], read_row)?;
+        let mut stmt = self.0.prepare_cached(&q.sql(false))?;
+        let rows = stmt.query_map(q.values(), read_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -461,26 +489,29 @@ pub fn csv(rows: &[Row]) -> String {
         "\u{feff}视频标题,视频链接,BV号,昵称,UID,类型,评论ID,主评论ID,直接回复ID,时间,点赞,正文\r\n",
     );
     for r in rows {
-        let c = &r.item;
-        let fields = [
-            &r.title,
-            r.url().as_str(),
-            &r.bv,
-            &c.name,
-            &c.uid,
-            r.kind(),
-            &c.id,
-            &c.root,
-            &c.parent,
-            &c.time,
-            &c.likes.to_string(),
-            &c.body,
-        ]
-        .map(csv_field);
-        out.push_str(&fields.join(","));
-        out.push_str("\r\n");
+        append_csv(&mut out, r);
     }
     out
+}
+fn append_csv(out: &mut String, r: &Row) {
+    let c = &r.item;
+    let fields = [
+        &r.title,
+        r.url().as_str(),
+        &r.bv,
+        &c.name,
+        &c.uid,
+        r.kind(),
+        &c.id,
+        &c.root,
+        &c.parent,
+        &c.time,
+        &c.likes.to_string(),
+        &c.body,
+    ]
+    .map(csv_field);
+    out.push_str(&fields.join(","));
+    out.push_str("\r\n");
 }
 
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {

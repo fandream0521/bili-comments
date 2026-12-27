@@ -79,6 +79,15 @@ struct CommentsView {
     parent: Option<Row>,
     counts: (i64, i64),
     export: Option<String>,
+    exporting: Option<backend::services::comments::Export>,
+    pager: backend::services::comments::Pager,
+    pending: Option<backend::services::tasks::Task<backend::services::comments::Window>>,
+    started: Option<std::time::Instant>,
+    focus: Option<backend::threads::Key>,
+    total: usize,
+    discussions: usize,
+    sample: Vec<Row>,
+    query_failed: bool,
 }
 #[derive(Default)]
 struct VideoCatalog {
@@ -251,6 +260,9 @@ impl App for Library {
             ui.request_repaint_after(Duration::ZERO);
         }
         self.images.finish(ui);
+        if self.comments_view.pending.is_some() {
+            ui.request_repaint_after(Duration::from_millis(30));
+        }
         if self.maintenance_busy() || self.discover.pending.is_some() {
             ui.request_repaint_after(Duration::from_millis(200));
         }

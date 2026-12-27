@@ -13,10 +13,10 @@ impl Library {
                 }
             });
         ui.scroll().fill().gap(10).children(|ui| {
-            let n = self.comments_view.rows.len().min(100);
+            let n = self.comments_view.sample.len();
             let scope = format!(
                 "样本 {n} / {} 条 · {} · 按入库顺序取最新",
-                self.comments_view.rows.len(),
+                self.comments_view.total,
                 if self.comments_view.filters.bv.is_empty() {
                     "全部视频"
                 } else {
@@ -34,7 +34,7 @@ impl Library {
                     .disabled(n == 0 || a.task.is_some())
                     .clicked()
                 {
-                    a.sample = self.comments_view.rows[..n].to_vec();
+                    a.sample = self.comments_view.sample.clone();
                     a.scope = scope.clone();
                     a.report = ai::local(&a.sample);
                 }
@@ -52,7 +52,7 @@ impl Library {
                 Self::model_inputs(ui, a);
                 ui.text(format!(
                     "仅发送当前筛选的前 {} 条正文与序号。正文可能含个人信息，请确认服务可信。",
-                    self.comments_view.rows.len().min(100)
+                    self.comments_view.sample.len()
                 ))
                 .muted()
                 .text_sm()
@@ -65,11 +65,11 @@ impl Library {
                     })
                     .primary()
                     .w_fill()
-                    .disabled(a.task.is_some() || self.comments_view.rows.is_empty())
+                    .disabled(a.task.is_some() || self.comments_view.sample.is_empty())
                     .clicked()
                 {
                     let template = a.template;
-                    a.sample = self.comments_view.rows[..n].to_vec();
+                    a.sample = self.comments_view.sample.clone();
                     a.scope = format!("{} · {}", ai::TEMPLATES[template], scope);
                     a.task = Some(backend::services::analysis::analyze(
                         a.endpoint(),

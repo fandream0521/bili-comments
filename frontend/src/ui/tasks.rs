@@ -73,7 +73,6 @@ fn row(
                 }
             }
         });
-    ui.separator();
     action
 }
 impl Library {
@@ -246,6 +245,21 @@ impl Library {
                                 .extend(self.collection.queued.iter().map(|h| h.bv.clone()));
                         }
                     }
+                    // Queue history has the latest result for each queued video across all pages.
+                    let failures = self.tasks.history.iter().filter(|r| r.retryable());
+                    let failed = failures.clone().count();
+                    if ui
+                        .button(format!("只选失败项（{failed}）"))
+                        .small()
+                        .outline()
+                        .tooltip(
+                            "跨页选择最近一次失败的视频，跳过身份核验问题。点击继续所选才会启动。",
+                        )
+                        .disabled(failed == 0)
+                        .clicked()
+                    {
+                        self.ledger.selected = failures.map(|r| r.bv.clone()).collect();
+                    }
                     let count = self.ledger.selected.len();
                     ui.text(format!("已选 {count} 项")).muted();
                     if ui
@@ -353,6 +367,7 @@ impl Library {
                                     }) {
                                         action = Some(a);
                                     }
+                                    ui.separator();
                                 }
                             } else {
                                 for r in records {
@@ -378,6 +393,7 @@ impl Library {
                                     }) {
                                         action = Some(a);
                                     }
+                                    ui.separator();
                                 }
                             }
                         });
@@ -417,6 +433,7 @@ impl Library {
             return;
         }
         if remove_selected {
+            self.tasks.dirty = true;
             for bv in std::mem::take(&mut self.ledger.selected) {
                 match self.db.dequeue(uid, &bv) {
                     Ok(()) => self.collection.queued.retain(|h| h.bv != bv),

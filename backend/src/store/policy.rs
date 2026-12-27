@@ -130,16 +130,40 @@ impl Store {
         .collect::<rusqlite::Result<_>>()?)
     }
     pub fn snapshot(&self, bv: &str, account: Option<&str>, full: bool) -> Result<Snapshot> {
+        let mut s = self.resume_state(bv, account, full)?;
         let mut q = self
             .0
             .prepare_cached("SELECT id FROM comments WHERE bv=?")?;
-        let existing = q
+        s.existing = q
             .query_map([bv], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut s = Snapshot {
-            existing,
-            ..Default::default()
-        };
+        Ok(s)
+    }
+    pub(crate) fn capture_snapshot(
+        &self,
+        bv: &str,
+        account: Option<&str>,
+        full: bool,
+    ) -> Result<(Snapshot, Option<std::path::PathBuf>)> {
+        match self.database_path() {
+            Some(path) => Ok((self.resume_state(bv, account, full)?, Some(path))),
+            None => Ok((self.snapshot(bv, account, full)?, None)),
+        }
+    }
+    pub(crate) fn known_on_page(&self, bv: &str, ids: &[&str]) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut q = self.0.prepare_cached(
+            "SELECT id FROM comments WHERE bv=?1 AND id IN (SELECT value FROM json_each(?2))",
+        )?;
+        Ok(
+            q.query_map(params![bv, serde_json::to_string(ids)?], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
+        )
+    }
+    fn resume_state(&self, bv: &str, account: Option<&str>, full: bool) -> Result<Snapshot> {
+        let mut s = Snapshot::default();
         if let Some(uid) = account {
             let key = [uid, bv];
             let state: Option<i64> = self

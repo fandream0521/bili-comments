@@ -91,6 +91,7 @@ struct Plan {
     latest: bool,
     check: bool,
     snapshot: Snapshot,
+    library: Option<PathBuf>,
     budget: Budget,
 }
 
@@ -104,6 +105,7 @@ pub fn start(bv: String, dir: PathBuf, expected: Option<String>) -> Job {
             latest: false,
             check: false,
             snapshot: Snapshot::default(),
+            library: None,
             budget: Budget::from(Policy::default()),
         },
     )
@@ -117,6 +119,7 @@ pub fn check(bv: String, dir: PathBuf, expected: Option<String>) -> Job {
             latest: false,
             check: true,
             snapshot: Snapshot::default(),
+            library: None,
             budget: Budget::from(Policy::default()),
         },
     )
@@ -132,7 +135,7 @@ pub fn start_ordered(
         db.blocked()?.is_none(),
         "站点暂时限制访问，请稍后检查访问状态"
     );
-    let snapshot = db.snapshot(&bv, expected.as_deref(), budget.full)?;
+    let (snapshot, library) = db.capture_snapshot(&bv, expected.as_deref(), budget.full)?;
     Ok(spawn(
         bv,
         dir,
@@ -141,6 +144,7 @@ pub fn start_ordered(
             latest: !budget.full,
             check: false,
             snapshot,
+            library,
             budget,
         },
     ))
@@ -208,6 +212,7 @@ fn run(
         latest,
         check,
         snapshot,
+        library,
         mut budget,
     } = plan;
     let Snapshot {
@@ -220,6 +225,7 @@ fn run(
     let mut anchors = serde_json::to_string(&cursors)?;
     drop(cursors);
     let mut scan = progress::Scan::new(existing);
+    let reader = library.as_deref().map(Store::reader).transpose()?;
     let started = Instant::now();
     if let Some(reason) = budget.pause() {
         return Err(Pause(reason.into()).into());
@@ -310,6 +316,9 @@ fn run(
                     progress.network |=
                         response::merge(&mut page, std::mem::take(&mut pending), &progress.seen)
                             > 0;
+                    if let Some(db) = &reader {
+                        scan.lookup(db, &page)?;
+                    }
                     scan.admit(&mut page, &mut budget.remaining);
                     progress.record(&mut page, expected.as_deref());
                     page.checkpoint.full = budget.full;

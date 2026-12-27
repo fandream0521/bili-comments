@@ -1,4 +1,66 @@
 use super::*;
+use backend::services::comments::{Scope, Window};
+
+impl CommentsView {
+    pub(super) fn scope(&self) -> Scope {
+        let f = &self.filters;
+        let (from, to) = f
+            .range
+            .map(|(a, b)| (a.to_string(), b.add_days(1).to_string()))
+            .unwrap_or_else(|| stats::period(f.days));
+        Scope {
+            bv: f.bv.clone(),
+            uid: f.uid.clone(),
+            text: f.query.clone(),
+            from,
+            to,
+            source: f.source.clone(),
+            thread: f.thread,
+        }
+    }
+    pub(super) fn selected_key(&self) -> Option<backend::threads::Key> {
+        self.focus.clone().or_else(|| {
+            self.selected
+                .and_then(|i| self.rows.get(i))
+                .map(|r| (r.bv.clone(), r.item.id.clone()))
+        })
+    }
+    fn clear_page(&mut self) {
+        self.rows.clear();
+        self.sample.clear();
+        self.feed.groups.clear();
+        self.feed.targets.clear();
+        self.parent = None;
+        self.selected = None;
+        self.total = 0;
+        self.discussions = 0;
+        self.participants = 0;
+        self.counts = (0, 0);
+    }
+    fn install(&mut self, mut page: Window) {
+        self.total = page.total;
+        self.discussions = page.discussions;
+        self.participants = page.participants;
+        self.counts = page.counts;
+        self.sample = page.sample;
+        let focus = self.focus.take();
+        self.selected = focus.as_ref().and_then(|(bv, id)| {
+            page.rows
+                .iter()
+                .position(|r| &r.bv == bv && &r.item.id == id)
+        });
+        if self.selected.is_none() {
+            if focus.is_some() {
+                self.show_detail = false;
+            }
+            self.selected = (!page.rows.is_empty()).then_some(0);
+        }
+        page.feed.restore_display(&mut self.feed);
+        self.rows = page.rows;
+        self.feed = page.feed;
+    }
+}
+
 impl Library {
     pub(super) fn load_videos(&mut self) -> anyhow::Result<()> {
         self.reload_queue()?;
@@ -36,40 +98,65 @@ impl Library {
         Ok(())
     }
     pub(super) fn refresh(&mut self) -> anyhow::Result<()> {
-        let started = std::time::Instant::now();
-        let f = &self.comments_view.filters;
-        let (from, to) = f
-            .range
-            .map(|(a, b)| (a.to_string(), b.add_days(1).to_string()))
-            .unwrap_or_else(|| stats::period(f.days));
-        let results = backend::services::comments::Query {
-            bv: &f.bv,
-            uid: &f.uid,
-            text: &f.query,
-            from: &from,
-            to: &to,
-            source: &f.source,
-            thread: f.thread,
+        let focus = self.comments_view.selected_key();
+        self.request_comments(focus, true)
+    }
+    pub(super) fn request_comments(
+        &mut self,
+        focus: Option<backend::threads::Key>,
+        clear: bool,
+    ) -> anyhow::Result<()> {
+        let v = &mut self.comments_view;
+        if clear {
+            v.clear_page();
         }
-        .load(&self.db)?;
-        self.comments_view.participants = results.participants;
-        self.comments_view.counts = results.counts;
-        let rows = results.rows;
-        let old = self
-            .comments_view
-            .selected
-            .and_then(|i| self.comments_view.rows.get(i));
-        self.comments_view.selected = old
-            .and_then(|r| {
-                rows.iter()
-                    .position(|n| r.bv == n.bv && r.item.id == n.item.id)
-            })
-            .or_else(|| (!rows.is_empty()).then_some(0));
-        self.comments_view.feed.rebuild(&rows, &self.db)?;
-        self.comments_view.rows = rows;
-        self.update_parent()?;
-        self.redraw.refresh_ms = started.elapsed().as_millis();
-        Ok(())
+        v.focus = focus;
+        v.query_failed = false;
+        v.started = Some(std::time::Instant::now());
+        v.pending = Some(
+            v.pager
+                .request(&self.db, v.scope(), v.feed.order, v.feed.page),
+        );
+        self.poll_comments()
+    }
+    pub(super) fn change_page(&mut self, page: usize) {
+        let v = &mut self.comments_view;
+        v.feed.page = page;
+        v.feed.epoch = v.feed.epoch.wrapping_add(1);
+        v.comment_position = Position::default();
+        v.show_detail = false;
+        if let Err(e) = self.request_comments(None, true) {
+            self.error = e.to_string();
+        }
+    }
+    pub(super) fn poll_comments(&mut self) -> anyhow::Result<()> {
+        let v = &mut self.comments_view;
+        if let Some(result) = v.exporting.as_ref().and_then(|t| t.poll()) {
+            v.exporting = None;
+            match result {
+                Ok(path) => v.export = Some(path.display().to_string()),
+                Err(e) => self.error = e.to_string(),
+            }
+        }
+        let Some(result) = v.pending.as_ref().and_then(|t| t.poll()) else {
+            return Ok(());
+        };
+        v.pending = None;
+        self.redraw.refresh_ms = v.started.take().map_or(0, |s| s.elapsed().as_millis());
+        match result {
+            Ok(page) => {
+                if v.focus.is_none() {
+                    v.focus = v.selected_key();
+                }
+                v.install(page);
+            }
+            Err(e) => {
+                v.clear_page();
+                v.query_failed = true;
+                return Err(e);
+            }
+        }
+        self.update_parent()
     }
     pub(super) fn update_parent(&mut self) -> anyhow::Result<()> {
         self.comments_view.parent = match self
@@ -85,7 +172,8 @@ impl Library {
     pub(super) fn apply(&mut self) {
         self.comments_view.comment_position = Position::default();
         self.comments_view.feed.reset();
-        if let Err(e) = self.refresh() {
+        self.comments_view.show_detail = false;
+        if let Err(e) = self.request_comments(None, true) {
             self.error = e.to_string();
         }
     }
