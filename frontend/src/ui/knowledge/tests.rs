@@ -1,0 +1,113 @@
+use super::*;
+#[test]
+fn v2_kb_window() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("kb-render-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let mut db = Store::open(":memory:")?;
+    let d = Document::note("任务资料", "蒙德", "安柏赠送风之翼。");
+    db.stage_docs("guest", std::slice::from_ref(&d))?;
+    db.review(
+        "guest",
+        &d.key(),
+        1,
+        &Policy {
+            active: true,
+            ..Default::default()
+        },
+    )?;
+    let p: store::Page = serde_json::from_value(
+        serde_json::json!({"bv":"BV1pjmDznE1N","title":"剧情讨论","gate":false,"rows":[{"id":"11","uid":"23","name":"用户","body":"安柏送了什么？","root":"","parent":"","time":"今天","likes":1}]}),
+    )?;
+    db.merge(&p, &mut Default::default())?;
+    let icon = cpui::Bitmap::from_png(include_bytes!("../../../assets/icon.png"))?;
+    let mut app = Library::new(db, backend::services::storage::Storage::under(&tmp), icon)?;
+    app.nav.screen = Screen::Knowledge;
+    app.kb.attach(&app.db, "guest", &p.bv, "11")?;
+    app.kb.pick_role(&app.db, -1)?;
+    app.kb.writer.origin = Some(app.kb.personas.current().stamp());
+    app.kb.writer.body = "看这段任务对白，安柏送的是风之翼。".into();
+    app.kb.lookup.query = "风之翼".into();
+    app.kb.lookup.hits = app
+        .db
+        .lookup("guest", &p.bv, &app.kb.lookup.query, "", false)?;
+    app.kb.writer.refs = app.kb.lookup.hits.clone();
+    app.kb.view(&app.db, app.kb.docs[0].clone())?;
+    app.kb.quests.catalog = catalog(
+        serde_json::json!({"quests":[{"id":354,"title":"随风而来的骑士","category":"魔神任务","chapter_title":"捕风的异乡人","lines":33,"status":"has_dialogue"}],"parts":{"354":234}}),
+    )?;
+    let tree = if let Some(folder) = std::env::var_os("GI_EBOOK_SAMPLE") {
+        serde_json::from_slice(&std::fs::read(PathBuf::from(folder).join("tree.json"))?)?
+    } else {
+        serde_json::json!({"sha":"a".repeat(40),"truncated":false,"tree":[{"sha":"b".repeat(40),"type":"blob","mode":"100644","path":"characters/1.0-蒙德-安柏.md","size":14013}]})
+    };
+    app.kb.books.replace(materials::directory(tree)?);
+    app.kb.books.selected = app
+        .kb
+        .books
+        .entries
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    for i in 1..=56 {
+        let mut q = app.kb.quests.catalog[0].clone();
+        q.id += i;
+        q.title = format!("剧情测试 · 第 {i} 段");
+        if i > 40 {
+            q.category = "传说任务".into();
+        }
+        app.kb.quests.catalog.push(q);
+    }
+    app.kb.quests.selected = app.kb.quests.catalog.iter().map(|q| q.id).collect();
+    let mut pending = Vec::new();
+    for title in [
+        "蒙德 · 城邦笔记",
+        "蒙德 · 风之翼",
+        "蒙德 · 西风骑士团",
+        "蒙德 · 风起地",
+        "蒙德 · 侦察骑士",
+        "蒙德 · 初遇安柏",
+    ] {
+        pending.push(Document::note(
+            title,
+            "剧情片段",
+            "一份用于核对审核界面的本机测试资料。",
+        ));
+    }
+    app.db.stage_docs("guest", &pending)?;
+    app.kb.docs = app.db.documents("guest")?;
+    app.kb.view(&app.db, app.kb.docs[0].clone())?;
+    app.kb.notice.clear();
+    app.kb.local.format = 2;
+    for (dark, width, height) in [(false, 1240, 780), (true, 900, 575)] {
+        let mut target = cpui::Offscreen::new(width as f32, height as f32, 1.)?;
+        for tab in 0..=7 {
+            let mut ctx = cpui::Context::new(theme(dark));
+            app.kb.tab = if tab == 7 { 1 } else { tab.min(5) };
+            app.kb.bulk.test_preview(&app.kb.docs, tab == 7);
+            app.kb.personas.test_edit(tab == 6);
+            for _ in 0..3 {
+                ctx.frame(&mut target, &mut app);
+            }
+            let snap = target.snapshot();
+            assert_eq!(snap.pixels.len(), (width * height) as usize);
+            if let Some(out) = std::env::var_os("KB_RENDER") {
+                let pixels: Vec<u8> = snap
+                    .pixels
+                    .iter()
+                    .flat_map(|p| {
+                        let [_, r, g, b] = p.to_be_bytes();
+                        [r, g, b]
+                    })
+                    .collect();
+                image::save_buffer(
+                    PathBuf::from(out).join(format!("kb-{tab}-{width}.png")),
+                    &pixels,
+                    width,
+                    height,
+                    image::ColorType::Rgb8,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}

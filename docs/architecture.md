@@ -1,0 +1,48 @@
+# 桌面程序架构
+
+项目在 Windows 上构建为一个 EXE。Cargo 工作区把桌面程序和本地后端分成两个包，前端调用链接到同一进程的 Rust 库，无需额外服务、端口或本地 HTTP 通信。保留原来的 SQLite 表和用户数据目录。
+
+## 代码入口
+
+| 职责 | 文件 | 边界 |
+|---|---|---|
+| 桌面启动和资源 | [frontend/src/main.rs](../frontend/src/main.rs)、[frontend/assets](../frontend/assets) | 初始化外观、图标和 CPUI 窗口 |
+| 窗口状态和路由 | [ui.rs](../frontend/src/ui.rs)、[navigation.rs](../frontend/src/ui/navigation.rs) | 管理页面、筛选、历史、滚动位置和当前勾选 |
+| 任务轮询和账号切换 | [lifecycle.rs](../frontend/src/ui/lifecycle.rs) | 在页面绘制前接收消息，统一丢弃旧身份的工作区和在途结果 |
+| 业务模型 | [domain.rs](../backend/src/domain.rs)、[calendar.rs](../backend/src/calendar.rs) | 评论、作者、视频、日期和统计区间。日期以北京时间为准 |
+| 业务流程 | [services](../backend/src/services) | 评论查询、用户筛选、统计、知识导入、审核、草稿校验、分类和存储目录 |
+| 数据持久化 | [store.rs](../backend/src/store.rs)、[store](../backend/src/store) | 封装连接、SQL、事务、版本、权限、索引与备份 |
+| 外部数据 | [media.rs](../backend/src/media.rs)、[materials](../backend/src/materials.rs)、[quests.rs](../backend/src/knowledge/quests.rs)、[capture.rs](../backend/src/capture.rs) | 负责协议、下载、解析、限制和格式校验。图片传给窗口时是缩略图像素 |
+| 回复 | [reply](../backend/src/reply)、[replies.rs](../frontend/src/ui/replies.rs) | 后端处理上下文、调度和演练规则，前端提供表单和预览。本次未启用真实自动发送 |
+
+## 新功能放在哪里
+
+页面只需读写一项已有数据时，可以调用后端公开的 Store 方法。涉及多个数据源、跨表约束、网络请求或多步处理时，将流程放在 backend/src/services。后端接收普通 Rust 值并返回数据、错误或任务。前端负责用户确认、展示文案和刷新。数据库连接和网络客户端留在后端。
+
+以统计页为例，前端提交视频、天数和日期组成的 Scope。后端在独立只读连接的同一事务中查询图表和用户排行。前端一次只等待一份结果，筛选条件已变时丢弃旧结果。内存库使用同步读取，避免新连接指向另一个空库。
+
+## 任务和数据一致性
+
+- 知识导入在后台顺序读取，单批 20 项。每批绑定发起账号，提交后才通知工作线程读取下一批。停止时已提交的批次保留。剩余勾选只在本次运行的当前账号内保留。
+- 批量审核使用独立的可写连接。所有选中版本在同一事务中校验并建立索引，取消或者出错时一起回滚。导入和审核使用不同的提交边界。
+- 分类任务按批写入，暂停在当前批完成后生效。起草前核对账号、角色、评论上下文和引用权限，接收结果时再次校验。关闭页面不等于停止已经发出的网络请求。
+- 旧版采集、搜索和登录保留原有 WebView2 线程模型。后端仍使用 Windows 原生接口。界面没有直接依赖 WebView2、HTTP 或 SQLite。
+- 新增可能影响本地数据的任务时，在 lifecycle.rs 同时考虑任务轮询、身份切换和数据维护互斥，并为切换中的迟到结果补充测试。
+
+## 验证
+
+在项目根目录执行以下命令。离线构建要求依赖已经缓存。
+
+```powershell
+cargo fmt --all --check
+cargo check -p bili-backend --all-targets --locked --offline
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --release --locked --offline
+node tests/architecture.cjs
+node tests/read-media.cjs
+cargo build -p bili-comments --release --locked --offline
+```
+
+常规测试使用内存库、临时文件、模拟服务和离屏渲染。需要联网、指定样本或大规模数据的测试保留单独的运行入口。`cargo --offline` 仅限制 Cargo 解析依赖时的联网行为。
+
+历史开发计划引用的 src/ui 现位于 frontend/src/ui，原 src 下的业务模块位于 backend/src。新文件位置以本页和实际源码为准。
