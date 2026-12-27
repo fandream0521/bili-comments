@@ -113,10 +113,11 @@ impl Library {
         v.focus = focus;
         v.query_failed = false;
         v.started = Some(std::time::Instant::now());
-        v.pending = Some(
-            v.pager
-                .request(&self.db, v.scope(), v.feed.order, v.feed.page),
-        );
+        v.pending =
+            Some(
+                v.pager
+                    .request_ranked(&self.db, v.scope(), v.feed.order, v.feed.page, v.popular),
+            );
         self.poll_comments()
     }
     pub(super) fn change_page(&mut self, page: usize) {

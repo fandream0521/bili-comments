@@ -1,7 +1,7 @@
 use crate::store::Row;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-pub(crate) fn content(body: &str) -> &str {
+pub fn content(body: &str) -> &str {
     let s = body.trim();
     if let Some(prefix) = s.strip_prefix("回复 @")
         && let Some((name, rest)) = prefix.split_once([':', '：'])
@@ -20,6 +20,35 @@ pub fn input(rows: &[Row]) -> String {
         .collect();
     json!(data).to_string()
 }
+/// Accept a single structured answer, optionally fenced or accompanied by
+/// prose. Multiple objects/arrays are ambiguous and must never be merged.
+pub(crate) fn structured<T: serde::de::DeserializeOwned>(raw: &str, open: char) -> Result<T> {
+    let raw = raw.trim();
+    let fail = || anyhow::anyhow!("模型应返回一份完整的 JSON 数据，请检查返回格式");
+    let start = raw.find(['[', '{']).ok_or_else(fail)?;
+    let data = &raw[start..];
+    if !data.starts_with(open) {
+        return Err(fail());
+    }
+    let mut stream = serde_json::Deserializer::from_str(data).into_iter::<T>();
+    let answer = stream.next().ok_or_else(fail)?.map_err(|_| fail())?;
+    let tail = &data[stream.byte_offset()..];
+    // A draft may contain a review warning outside the JSON. Only allow
+    // formatting around it, never discard a warning.
+    if open == '{' {
+        let prefix = raw[..start].trim().to_ascii_lowercase();
+        ensure!(
+            prefix.is_empty() && tail.trim().is_empty()
+                || matches!(prefix.as_str(), "```" | "```json") && tail.trim() == "```",
+            "草稿附有额外说明，需人工复核"
+        );
+    }
+    ensure!(
+        !tail.contains(['[', ']', '{', '}']) && !raw[..start].contains([']', '}']),
+        "模型返回多个或不完整的结果，请重新核对"
+    );
+    Ok(answer)
+}
 pub fn analyze(
     url: String,
     model: String,
@@ -33,6 +62,21 @@ pub fn analyze(
     );
     chat(url, model, key, &system, comments)
 }
+fn validate_endpoint(url: &str) -> Result<()> {
+    let uri = url
+        .parse::<ureq::http::Uri>()
+        .map_err(|_| anyhow::anyhow!("模型接口地址格式无效"))?;
+    let valid_host = uri.host().is_some_and(|s| !s.is_empty())
+        && uri.authority().is_some_and(|a| !a.as_str().contains('@'));
+    let local = matches!(uri.host(), Some("localhost" | "127.0.0.1")) && uri.port_u16().is_some();
+    ensure!(
+        valid_host
+            && (uri.scheme_str() == Some("https") || uri.scheme_str() == Some("http") && local),
+        "仅允许 HTTPS 或本机模型地址，请将密钥填在独立输入框"
+    );
+    Ok(())
+}
+
 pub fn chat(
     url: String,
     model: String,
@@ -40,12 +84,7 @@ pub fn chat(
     system: &str,
     comments: String,
 ) -> Result<String> {
-    ensure!(
-        url.starts_with("https://")
-            || url.starts_with("http://localhost:")
-            || url.starts_with("http://127.0.0.1:"),
-        "仅允许 HTTPS 或本机模型地址"
-    );
+    validate_endpoint(&url)?;
     ensure!(!model.trim().is_empty(), "请填写模型名");
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(120)))
@@ -60,30 +99,69 @@ pub fn chat(
         .send_json(json!({"model":model,"messages":[
             {"role":"system","content":system},
             {"role":"user","content":comments}
-        ]}))?
+        ]}))
+        .map_err(request_error)?
         .body_mut()
-        .read_json()?;
+        .with_config()
+        .limit(4 << 20)
+        .read_json()
+        .map_err(|_| anyhow::anyhow!("响应过大或格式不兼容，请检查 Chat Completions 地址"))?;
     Ok(res["choices"][0]["message"]["content"]
         .as_str()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("模型未返回有效文本"))?
         .to_owned())
 }
 
+fn request_error(e: ureq::Error) -> anyhow::Error {
+    use ureq::Error::{StatusCode, Timeout};
+    let reason = match e {
+        StatusCode(401 | 403) => "身份验证失败，请核对 API Key 与模型访问权限",
+        StatusCode(402) => "模型服务余额不足",
+        StatusCode(404) => "找不到模型或接口，请核对模型名称与完整地址",
+        StatusCode(413) => "请求过大，请减少样本数量",
+        StatusCode(429) => "请求过于频繁或额度不足，请稍后再试",
+        StatusCode(500..=599) => "模型服务暂不可用，请稍后再试",
+        StatusCode(code) => {
+            return anyhow::anyhow!("模型请求失败（HTTP {code}），请核对接口与参数");
+        }
+        Timeout(_) => "模型请求超时，请稍后再试",
+        _ => "模型连接失败，请检查网络和接口地址",
+    };
+    anyhow::anyhow!(reason)
+}
 pub const TEMPLATES: [&str; 3] = ["观点与分歧", "问题与建议", "情绪与原因"];
 pub fn citations(text: &str, n: usize) -> Vec<usize> {
+    parse_citations(text, n).0
+}
+pub(crate) fn parse_citations(text: &str, n: usize) -> (Vec<usize>, Vec<String>) {
     let mut seen = std::collections::HashSet::new();
-    text.split('[')
-        .skip(1)
-        .filter_map(|part| {
-            let (s, _) = part.split_once(']')?;
-            if !s.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
+    let mut valid = Vec::new();
+    let mut bad = Vec::new();
+    for part in text.split('[').skip(1) {
+        let Some((group, _)) = part.split_once(']') else {
+            continue;
+        };
+        let ids = group.split([',', '，', '、']).map(str::trim);
+        if !ids
+            .clone()
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        for id in ids {
+            if let Ok(i) = id.parse::<usize>()
+                && (1..=n).contains(&i)
+            {
+                if seen.insert(i) {
+                    valid.push(i);
+                }
+            } else if bad.len() < 10 && !bad.iter().any(|b| b == id) {
+                bad.push(id.chars().take(24).collect::<String>());
             }
-            let id = s.parse::<usize>().ok()?;
-            (id > 0 && id <= n && seen.insert(id)).then_some(id)
-        })
-        .collect()
+        }
+    }
+    (valid, bad)
 }
 fn refs(ids: &[usize]) -> String {
     ids.iter()
@@ -223,4 +301,31 @@ fn ai_skips_direct_reply_prefix_and_keeps_message() {
     assert_eq!(content("回复 @示例123 ：评论内容"), "评论内容");
     assert_eq!(content("回复 @用户"), "回复 @用户");
     assert_eq!(content("普通正文 @用户: 示例"), "普通正文 @用户: 示例");
+}
+
+#[test]
+fn grouped_citations_preserve_order_and_reject_invalid_groups() {
+    let (valid, bad) = parse_citations("[3，2, 1、2] [3] [0,4] [4] [作者, 5] [1-5] [2,]", 3);
+    assert_eq!(valid, [3, 2, 1]);
+    assert_eq!(bad, ["0", "4"]);
+}
+
+#[test]
+fn model_endpoint_requires_https_or_a_local_port() {
+    for url in [
+        "http://localhost:1234/chat",
+        "http://127.0.0.1:5555/",
+        "https://example.org/v1/chat/completions",
+    ] {
+        assert!(validate_endpoint(url).is_ok());
+    }
+    for url in [
+        "http://example.org",
+        "https://",
+        "https://name@example.org/",
+        "http://localhost:1234@example.org/",
+        "http://localhost/chat",
+    ] {
+        assert!(validate_endpoint(url).is_err());
+    }
 }

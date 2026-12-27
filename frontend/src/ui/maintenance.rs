@@ -130,10 +130,6 @@ impl Library {
             }
         };
         self.reset_scoped_views();
-        self.report.sample.clear();
-        self.report.report.clear();
-        self.report.scope.clear();
-        self.report.open = false;
         self.comments_view.show_detail = false;
         self.users = Default::default();
         self.stats = Default::default();
@@ -253,13 +249,13 @@ impl Library {
                     Action::Restore(file, full) => format!(
                         "将用 {file} 替换视频、评论、版本和采集记录。{}清空提及候选，保留本机账号、设置和处理保护，暂停回复模拟。",
                         if *full {
-                            "还将覆盖全部账号的知识、分类、角色和草稿，恢复的资料需要重新授权共享、公开回复和模型使用。"
+                            "还将覆盖全部账号的知识、分类、角色、草稿及兼容的分析报告，恢复的资料需要重新授权共享、公开回复和模型使用。"
                         } else {
-                            "保留本机知识、分类、角色和草稿。"
+                            "保留本机知识、分类、角色、草稿和分析报告。"
                         }
                     ),
                     Action::Remove(video, id) => format!(
-                        "将删除{} {id} 的本地评论及相关版本，清除受影响视频的断点。不会删除站内内容，重新同步可能再次收录。",
+                        "将删除{} {id} 的本地评论、相关版本和所有身份下包含这些样本的整份分析报告，清除受影响视频的断点。不会删除站内内容，重新同步可能再次收录。",
                         if *video { "视频" } else { "UID" }
                     ),
                     Action::Compact=>"将检查并压缩评论库，期间暂停其他操作。请先自行备份并预留约两倍数据库大小的可用空间。".into(),
@@ -294,12 +290,12 @@ impl Library {
                     d.pending = Some(Action::Cache(false));
                 }
             });
-            ui.text("备份含评论、UID、任务、分类、知识、角色和草稿。默认只恢复评论及采集记录，关联分类需复核。恢复后回复模拟暂停。")
+            ui.text("备份含评论、UID、任务、分类、知识、角色、草稿和分析报告。默认只恢复评论及采集记录，关联分类需复核。恢复后回复模拟暂停。")
                 .text_sm()
                 .muted()
                 .w_fill();
             if !d.backups.is_empty() {
-                ui.checkbox(&mut d.restore_v2, "同时恢复知识库、分类、角色和草稿（需要兼容的 V2 备份）");
+                ui.checkbox(&mut d.restore_v2, "同时恢复知识库、分类、角色、草稿和报告（旧备份缺少报告表时保留本机报告）");
                 ui.row().w_fill().gap(12).items_center().children(|ui| {
                     ui.select(&mut d.backup, &d.backups).w_fill().aria_label("备份文件");
                     if ui.button("恢复备份").outline().disabled(busy).clicked() {

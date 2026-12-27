@@ -84,7 +84,7 @@ struct Draft {
     review: bool,
 }
 pub fn validate(s: &str, n: usize) -> Result<(String, String)> {
-    let d: Draft = serde_json::from_str(s).context("模型输出不符合草稿格式")?;
+    let d: Draft = ai::structured(s, '{').context("模型输出不符合草稿格式")?;
     ensure!(
         d.questions.len() == d.evidence.len()
             && !d.questions.is_empty()
@@ -110,6 +110,9 @@ pub fn validate(s: &str, n: usize) -> Result<(String, String)> {
 fn v2_draft_checks() {
     let good = r#"{"questions":["a","b"],"evidence":[[1],[2]],"missing":[],"draft":"回答","review":false}"#;
     assert!(validate(good, 2).is_ok());
+    assert!(validate(&format!("```json\n{good}\n```"), 2).is_ok());
+    assert!(validate(&format!("{good}\n{good}"), 2).is_err());
+    assert!(validate(&format!("{good} 需要复核"), 2).is_err());
     assert!(validate(good, 1).is_err());
     assert!(validate(&good.replace("[2]", "[]"), 2).is_err());
 }

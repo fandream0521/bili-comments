@@ -227,3 +227,26 @@ fn file_reader_invalidates_cache_and_export_is_not_page_limited() -> Result<()> 
     }
     anyhow::bail!("测试库未释放")
 }
+
+#[test]
+fn popular_sample_respects_full_filter_and_stable_ties() -> Result<()> {
+    let mut db = Store::open(":memory:")?;
+    setup(&mut db)?;
+    let mut pager = Pager::default();
+    for uid in ["", "11"] {
+        let scope = Scope {
+            uid: uid.into(),
+            ..Default::default()
+        };
+        let mut expected = scope.query().load(&db)?.rows;
+        expected.sort_by_key(|r| std::cmp::Reverse(r.item.likes));
+        expected.truncate(100);
+        let window = pager
+            .request_ranked(&db, scope, 2, 1, true)
+            .poll()
+            .unwrap()?;
+        assert_eq!(csv(&window.sample), csv(&expected));
+        assert!(window.sample.iter().any(|r| !r.item.root.is_empty()));
+    }
+    Ok(())
+}

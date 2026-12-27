@@ -137,6 +137,12 @@ impl Store {
                         [],
                     )?;
                 }
+                // Older backups have no reports. Keep existing reports in that case.
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM archived.sqlite_schema WHERE type='table' AND name='analysis_reports')",[],|r|r.get::<_,bool>(0))?{
+                    ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM archived.sqlite_schema a JOIN main.sqlite_schema m ON a.name=m.name AND a.sql=m.sql WHERE a.name='analysis_reports' AND a.type='table')",[],|r|r.get::<_,bool>(0))?,"报告表不兼容，请改用仅恢复评论");
+                    tx.execute("DELETE FROM main.analysis_reports",[])?;
+                    tx.execute("INSERT INTO main.analysis_reports SELECT * FROM archived.analysis_reports",[])?;
+                }
                 tx.execute("UPDATE kb_docs SET publish=0,remote=0,auto=0,reader=''", [])?;
                 super::knowledge::rebuild(&tx)?;
                 ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM sentiment_items WHERE state NOT BETWEEN 0 AND 7 UNION ALL SELECT 1 FROM sentiment_overrides WHERE label NOT BETWEEN 0 AND 4)",[],|r|r.get::<_,bool>(0))?,"分类记录无效");
@@ -179,6 +185,19 @@ impl Store {
         );
         let before = self.backup(dir)?;
         let tx = self.0.transaction()?;
+        // Reports can quote any sample. Remove the entire report on a match.
+        if video {
+            tx.execute("DELETE FROM analysis_reports WHERE EXISTS(
+                SELECT 1 FROM json_each(analysis_reports.sources) j WHERE json_extract(j.value,'$.bv')=?1)",[value])?;
+        } else {
+            tx.execute(
+                "DELETE FROM analysis_reports WHERE EXISTS(
+                SELECT 1 FROM json_each(analysis_reports.sources) j
+                WHERE EXISTS (SELECT 1 FROM comments c WHERE c.bv=json_extract(j.value,'$.bv')
+                    AND c.id=json_extract(j.value,'$.id') AND c.uid=?1))",
+                [value],
+            )?;
+        }
         tx.execute(&format!("DELETE FROM reply_drafts WHERE (bv,id) IN (SELECT bv,id FROM comments WHERE {filter})"),[value])?;
         tx.execute(&format!("DELETE FROM reply_attempts WHERE (bv,id) IN (SELECT bv,id FROM comments WHERE {filter})"),[value])?;
         for name in ["sentiment_items", "sentiment_overrides"] {

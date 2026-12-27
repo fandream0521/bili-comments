@@ -3,6 +3,7 @@ use super::*;
 impl Library {
     // Clear every view which can retain account-scoped data or old background results.
     pub(super) fn reset_scoped_views(&mut self) {
+        self.report = Default::default();
         self.scheduler = Default::default();
         self.users = Default::default();
         self.comments_view.pager = Default::default();
@@ -45,6 +46,7 @@ impl Library {
             || self.session.login.is_some()
             || self.collection.checking.is_some()
             || self.report.task.is_some()
+            || self.report.probe.is_some()
     }
     pub(super) fn tick(&mut self, ui: &mut Ui<'_>) {
         self.images.begin();
@@ -61,9 +63,6 @@ impl Library {
             self.status.clear();
         }
         self.tick_schedule(ui);
-        if let Some(result) = self.report.task.as_ref().and_then(|task| task.poll()) {
-            self.report.report = result.unwrap_or_else(|err| format!("分析失败：{err}"));
-            self.report.task = None;
-        }
+        self.report.poll();
     }
 }

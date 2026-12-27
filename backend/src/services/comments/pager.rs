@@ -45,6 +45,7 @@ struct Cache {
     entries: Vec<Entry>,
 }
 struct Request {
+    popular: bool,
     scope: Scope,
     order: u8,
     page: usize,
@@ -97,7 +98,7 @@ impl Request {
                 discussions: index.discussions(),
                 participants: index.participants,
                 counts: index.counts,
-                sample: index.sample(db)?,
+                sample: index.sample(db, self.popular)?,
             })
         })
     }
@@ -110,8 +111,24 @@ impl Pager {
         self.0.cancel();
     }
     pub fn request(&mut self, db: &Store, scope: Scope, order: u8, page: usize) -> Task<Window> {
+        self.request_ranked(db, scope, order, page, false)
+    }
+    pub fn request_ranked(
+        &mut self,
+        db: &Store,
+        scope: Scope,
+        order: u8,
+        page: usize,
+        popular: bool,
+    ) -> Task<Window> {
         self.0.run(db, move |db, cache| {
-            Request { scope, order, page }.read(db, cache)
+            Request {
+                scope,
+                order,
+                page,
+                popular,
+            }
+            .read(db, cache)
         })
     }
 }

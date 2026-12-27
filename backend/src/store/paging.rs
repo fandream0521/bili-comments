@@ -34,6 +34,7 @@ pub(crate) struct Index {
     groups: Vec<Group>,
     order: Option<u8>,
     sample: Vec<i64>,
+    popular: Vec<i64>,
     pub total: usize,
     pub participants: usize,
     pub counts: (i64, i64),
@@ -48,6 +49,9 @@ impl Index {
         let mut lookup = HashMap::<String, HashMap<String, usize>>::new();
         let mut groups = Vec::<Group>::new();
         let mut sample = Vec::new();
+        // Keep only the best 100 (likes, rowid) pairs. Include replies even if
+        // their root was excluded by the filter.
+        let mut top = std::collections::BinaryHeap::new();
         let mut total = 0;
         let mut stmt = db.0.prepare_cached(&q.sql(true))?;
         let mut rows = stmt.query(q.values())?;
@@ -55,6 +59,15 @@ impl Index {
             let rid = row.get(0)?;
             if total < 100 {
                 sample.push(rid);
+            }
+            let likes: i64 = row.get(5)?;
+            let candidate = Reverse((likes, rid));
+            if top.len() < 100 {
+                top.push(candidate);
+            } else if let Some(mut worst) = top.peek_mut()
+                && candidate < *worst
+            {
+                *worst = candidate;
             }
             total += 1;
             let bv = row.get_ref(1)?.as_str()?;
@@ -74,7 +87,7 @@ impl Index {
                     i
                 }
             };
-            groups[i].add(rid, id, root, row.get_ref(4)?.as_str()?, row.get(5)?);
+            groups[i].add(rid, id, root, row.get_ref(4)?.as_str()?, likes);
         }
         drop(lookup);
         let (participants, counts) = match totals {
@@ -85,6 +98,7 @@ impl Index {
             groups,
             order: None,
             sample,
+            popular: top.into_iter().map(|Reverse((_, id))| id).collect(),
             total,
             participants,
             counts,
@@ -93,8 +107,14 @@ impl Index {
     pub fn discussions(&self) -> usize {
         self.groups.len()
     }
-    pub fn sample(&self, db: &Store) -> Result<Vec<Row>> {
-        db.rows_by_id(&self.sample)
+    pub fn sample(&self, db: &Store, popular: bool) -> Result<Vec<Row>> {
+        if !popular {
+            return db.rows_by_id(&self.sample);
+        }
+        let mut rows = db.rows_by_id(&self.popular)?;
+        // rows_by_id returns rowid DESC, so a stable sort preserves ties.
+        rows.sort_by_key(|r| Reverse(r.item.likes));
+        Ok(rows)
     }
     pub fn page(&mut self, db: &Store, order: u8, page: usize) -> Result<(usize, Vec<Row>)> {
         if self.order != Some(order) {

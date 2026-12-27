@@ -188,12 +188,7 @@ pub fn fit_batch(items: &mut Vec<Item>) {
     }
 }
 fn decode(text: &str, n: usize) -> Result<Vec<Answer>> {
-    let text = text.trim();
-    let text = text
-        .strip_prefix("```json")
-        .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(text);
-    let values: Vec<Value> = serde_json::from_str(text)?;
+    let values: Vec<Value> = ai::structured(text, '[')?;
     let mut seen = vec![false; n];
     let mut out = vec![Answer::failed("未返回该编号"); n];
     for v in values {
@@ -314,5 +309,24 @@ impl Metrics {
             c.0[answer.state] += 1;
         }
         true
+    }
+}
+
+#[test]
+fn single_classification_payload_with_formatting() {
+    let rows = r#"[{"id":1,"label":"positive","reason":"认可 [示例]"}]"#;
+    for text in [
+        format!("结果如下：\n```JSON\n{rows}\n```"),
+        format!("{rows}\n\n以上为分类结果。"),
+    ] {
+        assert_eq!(decode(&text, 1).unwrap()[0].state, Label::Positive as usize);
+    }
+    for text in [
+        format!("{rows}\n{rows}"),
+        format!("{rows}\n["),
+        format!("[{rows}"),
+        "没有结果".to_owned(),
+    ] {
+        assert!(decode(&text, 1).is_err());
     }
 }

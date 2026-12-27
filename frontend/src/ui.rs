@@ -48,14 +48,15 @@ struct Filters {
 #[derive(Default)]
 struct Analysis {
     remote: bool,
-    sample: Vec<Row>,
-    scope: String,
+    work: analysis::Workspace,
     template: usize,
     open: bool,
     url: String,
     model: String,
     key: String,
-    report: String,
+    deepseek: bool,
+    probe: Option<backend::services::tasks::Task<String>>,
+    connection: String,
     task: Option<backend::services::tasks::Task<String>>,
 }
 impl Analysis {
@@ -64,6 +65,7 @@ impl Analysis {
             url: &self.url,
             name: &self.model,
             key: &self.key,
+            deepseek: self.deepseek,
         }
     }
 }
@@ -88,6 +90,7 @@ struct CommentsView {
     total: usize,
     discussions: usize,
     sample: Vec<Row>,
+    popular: bool,
     query_failed: bool,
 }
 #[derive(Default)]

@@ -85,18 +85,88 @@ impl Library {
         self.session.account_notice = outcome.unwrap_or_else(|err| err.to_string());
     }
     pub(super) fn model_inputs(ui: &mut Ui<'_>, a: &mut Analysis) {
-        ui.text("兼容 Chat Completions 的完整接口地址")
-            .muted()
+        use backend::services::analysis::{DEEPSEEK_URL, FLASH};
+        let mut changed = ui
+            .select(
+                &mut a.deepseek,
+                &[(false, "手动配置"), (true, "DeepSeek · 环境配置")],
+            )
+            .aria_label("模型来源")
+            .w_fill()
+            .changed();
+        if changed {
+            a.key.clear();
+            if a.deepseek {
+                a.url = DEEPSEEK_URL.into();
+                a.model = FLASH.into();
+            } else {
+                a.url.clear();
+                a.model.clear();
+            }
+        }
+        if a.deepseek {
+            ui.text("仅使用本机 DEEPSEEK_API_KEY，固定发送至 api.deepseek.com。")
+                .text_sm()
+                .muted()
+                .w_fill();
+        } else {
+            ui.text("兼容 Chat Completions 的完整接口地址")
+                .muted()
+                .text_sm()
+                .w_fill();
+            if ui
+                .text_input(&mut a.url)
+                .placeholder("https://…/v1/chat/completions")
+                .w_fill()
+                .changed()
+            {
+                a.key.clear();
+                changed = true;
+            }
+        }
+        changed |= ui
+            .text_input(&mut a.model)
+            .placeholder("模型名称")
+            .w_fill()
+            .changed();
+        if !a.deepseek {
+            changed |= ui
+                .text_input(&mut a.key)
+                .placeholder("API Key（仅本次运行）")
+                .password()
+                .w_fill()
+                .changed();
+        }
+        if changed {
+            a.connection.clear();
+            a.probe = None;
+            a.invalidate_preview();
+        }
+    }
+    fn model_test(&mut self, ui: &mut Ui<'_>) {
+        let a = &mut self.report;
+        ui.text("测试只发送一条虚构评论，可能产生少量模型费用。不会发送本机评论或知识库资料。")
             .text_sm()
+            .muted()
             .w_fill();
-        ui.text_input(&mut a.url)
-            .placeholder("https://…/v1/chat/completions")
-            .w_fill();
-        ui.text_input(&mut a.model).placeholder("模型名称").w_fill();
-        ui.text_input(&mut a.key)
-            .placeholder("API Key（仅本次运行）")
-            .password()
-            .w_fill();
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            if a.probe.is_some() {
+                ui.spinner();
+                if ui.button("停止等待").outline().clicked() {
+                    a.probe = None;
+                    a.connection = "已停止等待，已发出的请求可能仍会计费".into();
+                }
+            } else if ui
+                .button("测试连接")
+                .primary()
+                .disabled(a.model.trim().is_empty() || a.url.trim().is_empty())
+                .clicked()
+            {
+                a.connection.clear();
+                a.probe = Some(backend::services::analysis::probe(a.endpoint()));
+            }
+            ui.text(&a.connection).w_fill().text_sm();
+        });
     }
     pub(super) fn settings_page(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
@@ -122,7 +192,8 @@ impl Library {
                         .children(|ui| {
                             ui.heading("AI 模型");
                             Self::model_inputs(ui, &mut self.report);
-                            ui.text("配置仅在本次运行中生效。主动分析或确认生成草稿时才发送正文。正反面任务经确认后分批发送评论和精简上文，草稿还会发送选中的已授权资料。")
+                            self.model_test(ui);
+                            ui.text("配置仅在本次运行中生效，换号后请重新选择。主动分析或确认生成草稿时才发送正文。正反面任务经确认后分批发送评论和精简上文，草稿还会发送选中的已授权资料。")
                                 .muted().w_fill();
                         });
                 }

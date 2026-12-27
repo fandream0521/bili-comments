@@ -11,6 +11,7 @@ pub mod maintenance;
 pub(crate) mod paging;
 pub mod policy;
 pub mod replies;
+pub mod reports;
 pub mod roles;
 pub mod schedule;
 mod sentiment;
@@ -237,6 +238,7 @@ impl Store {
         replies::init(&db)?;
         delivery::init(&db)?;
         sentiment::init(&db)?;
+        reports::init(&db)?;
         Ok(Self(db))
     }
     pub fn dark_mode(&self) -> Result<bool> {

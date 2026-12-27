@@ -131,11 +131,7 @@ impl DraftContext<'_> {
         let origin = role.stamp();
         let input = reply::payload(self.path, self.refs, &role.style);
         let n = self.refs.len();
-        let (url, name, key) = (
-            model.url.to_owned(),
-            model.name.to_owned(),
-            model.key.to_owned(),
-        );
+        let (url, name, key) = (model.url.to_owned(), model.name.to_owned(), model.secret()?);
         Ok(Task::run(move || {
             let result = ai::chat(url, name, key, reply::PROMPT, input)?;
             let (body, note) = reply::validate(&result, n)?;
