@@ -5,6 +5,7 @@ use std::path::Path;
 pub mod audit;
 mod delivery;
 mod directory;
+mod history;
 mod knowledge;
 pub mod maintenance;
 pub(crate) mod paging;

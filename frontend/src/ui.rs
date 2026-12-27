@@ -253,6 +253,7 @@ impl App for Library {
                         &self.db,
                         &mut self.images,
                         &self.catalog.videos,
+                        &self.storage,
                         &mut self.nav.link,
                     )
                 }),

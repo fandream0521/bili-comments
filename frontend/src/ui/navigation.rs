@@ -139,7 +139,7 @@ impl Library {
         self.request_comments(v.selected, true)?;
         self.stats.restore(v.stats);
         self.trends.restore(v.trends);
-        self.users.restore(v.users, &self.db)?;
+        self.users.restore(v.users);
         self.switch_screen(v.screen);
         self.ledger.detail = v.ledger;
         self.ledger.page = v.ledger_page;
@@ -161,14 +161,14 @@ impl Library {
                 self.kb.attach(&self.db, &owner, &bv, &id)?;
                 self.switch_screen(Knowledge);
             }
-            Link::Profile(uid) => self.users.open_profile(&self.db, &uid)?,
+            Link::Profile(uid) => self.users.open_profile(&uid),
             Link::Tasks => self.switch_screen(Tasks),
             Link::People(bv, days, kind) => {
                 self.users.scope(bv, days, kind);
                 self.switch_screen(Users);
             }
             Link::Author(uid, bv, days) => {
-                self.users.author(&self.db, &uid, bv, days)?;
+                self.users.author(&uid, bv, days);
                 self.switch_screen(Users);
             }
             Link::Stats(bv, days) => {

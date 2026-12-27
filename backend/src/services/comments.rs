@@ -46,6 +46,17 @@ pub struct Export {
 }
 impl Export {
     pub fn start(db: &Store, scope: Scope, dir: PathBuf) -> Self {
+        Self::run(db, move |db, flag| {
+            db.stream_csv(&scope.query(), &dir, flag)
+        })
+    }
+    pub fn history(db: &Store, scope: super::users::history::Scope, dir: PathBuf) -> Self {
+        Self::run(db, move |db, flag| db.history_csv(&scope, &dir, flag))
+    }
+    fn run(
+        db: &Store,
+        write: impl FnOnce(&Store, &AtomicBool) -> Result<PathBuf> + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let task = match db.database_path() {
@@ -53,9 +64,9 @@ impl Export {
                 let db = Store::reader(&path)?;
                 let check = flag.clone();
                 db.interrupt_when(move || check.load(Ordering::Relaxed));
-                db.stream_csv(&scope.query(), &dir, &flag)
+                write(&db, &flag)
             }),
-            None => super::tasks::Task::ready(db.stream_csv(&scope.query(), &dir, &flag)),
+            None => super::tasks::Task::ready(write(db, &flag)),
         };
         Self { task, stop }
     }

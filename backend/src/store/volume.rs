@@ -13,14 +13,24 @@ fn timed<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
 #[test]
 #[ignore = "磁盘压力测试，在临时目录生成百万条合成评论"]
 fn million_comments() -> Result<()> {
-    volume(false)
+    volume(Benchmark::All)
 }
 #[test]
 #[ignore = "在本机临时库验证百万条评论分页与增量刷新"]
 fn million_paged() -> Result<()> {
-    volume(true)
+    volume(Benchmark::Paged)
 }
-fn volume(paged: bool) -> Result<()> {
+#[test]
+#[ignore = "百万条评论中单个 UID 含十万条发言的后台分页测试"]
+fn prolific_author() -> Result<()> {
+    volume(Benchmark::Author)
+}
+enum Benchmark {
+    All,
+    Paged,
+    Author,
+}
+fn volume(mode: Benchmark) -> Result<()> {
     let path = std::env::temp_dir().join(format!(
         "bili-bench-{}-{}.db",
         std::process::id(),
@@ -45,13 +55,25 @@ fn volume(paged: bool) -> Result<()> {
                 params![bv, n],
             )?;
         }
+        if matches!(mode, Benchmark::Author) {
+            // One reply in every other discussion belongs to the same author.
+            tx.execute(
+                "UPDATE comments SET uid='99999999',name='合成高频用户' WHERE rowid%10=2",
+                [],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     })?;
     drop(db);
     println!("db bytes: {}", std::fs::metadata(&path)?.len());
     db = timed("reopen", || Store::open(&path))?;
-    if paged {
+    if matches!(mode, Benchmark::Author) {
+        check_author(&db)?;
+        drop(db);
+        return remove(&path);
+    }
+    if matches!(mode, Benchmark::Paged) {
         use crate::services::comments::{Pager, Scope};
         let mut pager = Pager::default();
         let mut load = |db: &Store, order, page| {
@@ -131,13 +153,7 @@ fn volume(paged: bool) -> Result<()> {
         );
         drop(reader);
         drop(db);
-        for _ in 0..100 {
-            if std::fs::remove_file(&path).is_ok() {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        anyhow::bail!("测试库未释放");
+        return remove(&path);
     }
     let bv = "BV0000000000";
     let all = Query {
@@ -212,4 +228,68 @@ fn wait<T: Send + 'static>(task: crate::services::tasks::Task<T>) -> Result<T> {
         ensure!(start.elapsed().as_secs() < 120, "后台查询超时");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+fn remove(path: &Path) -> Result<()> {
+    for _ in 0..100 {
+        if std::fs::remove_file(path).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    anyhow::bail!("测试库未释放")
+}
+fn check_author(db: &Store) -> Result<()> {
+    use crate::services::users::history::{Author, Pager, Scope};
+    let mut pager = Pager::default();
+    let mut scope = Scope {
+        author: Author {
+            uid: "99999999".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (label, page, n) in [
+        ("author first", 0, 30),
+        ("author second", 1, 30),
+        ("author last", 3333, 10),
+    ] {
+        let h = timed(label, || {
+            wait(pager.request(db, scope.clone(), page, false))
+        })?;
+        assert_eq!(
+            (
+                h.summary.videos.len(),
+                h.summary.user.total,
+                h.summary.user.replies()
+            ),
+            (100, 100000, 100000)
+        );
+        assert_eq!((h.matched, h.page, h.rows.len()), (100000, page, n));
+        assert!(h.rows.iter().all(|r| r.item.uid == scope.author.uid));
+        assert!(h.insights.is_none());
+    }
+    for label in ["author insights", "author cached insights"] {
+        let h = timed(label, || wait(pager.request(db, scope.clone(), 0, true)))?;
+        let stats = h.insights.unwrap();
+        assert_eq!(stats.months[0].count, 100000);
+        assert_eq!(stats.contacts.len(), 10);
+        assert!(h.rows.is_empty());
+    }
+    scope.order = 2;
+    let h = timed("author likes", || {
+        wait(pager.request(db, scope.clone(), 0, false))
+    })?;
+    assert_eq!(h.rows[0].item.likes, 36);
+    scope.term = "跨视频检索".into();
+    let h = timed("author body", || {
+        wait(pager.request(db, scope.clone(), 0, false))
+    })?;
+    assert_eq!(h.matched, 100000);
+    scope.bv = "BV0000000012".into();
+    let h = timed("author one video", || {
+        wait(pager.request(db, scope, usize::MAX, false))
+    })?;
+    assert_eq!((h.matched, h.page, h.rows.len()), (1000, 33, 10));
+    Ok(())
 }

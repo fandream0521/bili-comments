@@ -38,6 +38,15 @@ fn user(r: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
     })
 }
 impl Store {
+    pub(super) fn register_fold(&self) -> Result<()> {
+        self.0.create_scalar_function(
+            "fold_text",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
+        )?;
+        Ok(())
+    }
     pub fn users_in(&self, bv: &str, from: &str, to: &str) -> Result<Vec<User>> {
         let mut stmt = self.0.prepare_cached(&aggregate(bv, false))?;
         Ok(stmt
@@ -53,14 +62,9 @@ impl Store {
     pub(crate) fn directory(&self, q: &FilterPage, rebuild: bool) -> Result<UserPage> {
         let db = &self.0;
         if rebuild {
-            db.create_scalar_function(
-                "fold_name",
-                1,
-                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-                |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
-            )?;
+            self.register_fold()?;
             db.execute_batch("DROP TABLE IF EXISTS temp.people;
-                CREATE TEMP TABLE people(uid TEXT,name TEXT,total INTEGER,videos INTEGER,roots INTEGER,likes INTEGER,first TEXT,last TEXT, folded TEXT AS (fold_name(name)) STORED);")?;
+                CREATE TEMP TABLE people(uid TEXT,name TEXT,total INTEGER,videos INTEGER,roots INTEGER,likes INTEGER,first TEXT,last TEXT, folded TEXT AS (fold_text(name)) STORED);")?;
             db.execute(
                 // The table is immutable for this snapshot. Rowid follows the
                 // default ranking, so late pages need no sort or index lookups.

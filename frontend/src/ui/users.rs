@@ -49,7 +49,7 @@ pub(super) struct View {
     ascending: bool,
     page: usize,
     position: Position,
-    profile: Option<(String, String, u8, usize, String, Position, bool)>,
+    profile: Option<ProfileView>,
 }
 #[derive(Default)]
 pub(super) struct Directory {
@@ -61,6 +61,7 @@ pub(super) struct Directory {
     position: Position,
     pub dirty: bool,
     result: UserPage,
+    jump: String,
     pager: users::Pager,
     pending: Option<Task<UserPage>>,
     search: String,
@@ -85,23 +86,13 @@ impl Directory {
             ascending: self.ascending,
             page: self.page,
             position: self.position.clone(),
-            profile: self.profile.as_ref().map(|p| {
-                (
-                    p.user.uid.clone(),
-                    p.bv.clone(),
-                    p.order,
-                    p.page,
-                    p.search.clone(),
-                    p.position.clone(),
-                    p.insight,
-                )
-            }),
+            profile: self.profile.as_ref().map(|p| p.view.clone()),
         }
     }
     pub fn resume(&mut self) {
         self.position.resume();
         if let Some(p) = &mut self.profile {
-            p.position.resume();
+            p.view.position.resume();
         }
     }
     pub fn in_profile(&self) -> bool {
@@ -112,8 +103,11 @@ impl Directory {
         self.dirty = true;
         self.position.resume();
     }
-    pub fn restore(&mut self, v: View, db: &Store) -> anyhow::Result<()> {
-        self.profile = None;
+    pub fn restore(&mut self, v: View) {
+        self.suspend();
+        self.error.clear();
+        self.jump.clear();
+        self.profile = v.profile.map(Profile::new);
         self.bv = v.bv;
         self.days = v.days;
         self.kind = v.kind;
@@ -126,20 +120,6 @@ impl Directory {
         self.page = v.page;
         self.position = v.position;
         self.dirty = true;
-        if let Some((uid, bv, order, page, search, position, insight)) = v.profile
-            && let Some(user) = self.lookup(db, &uid)?
-        {
-            let mut p = Profile::scoped(db, &user, self.days, bv)?;
-            p.order = order;
-            p.page = page;
-            p.search = search;
-            p.position = position;
-            p.insight = insight;
-            p.filter();
-            self.profile = Some(p);
-            self.dirty = false;
-        }
-        Ok(())
     }
     pub fn scope(&mut self, bv: String, days: u16, kind: u8) {
         *self = Self {
@@ -155,20 +135,15 @@ impl Directory {
             self.kind = 0;
         }
     }
-    pub fn author(&mut self, db: &Store, uid: &str, bv: String, days: u16) -> anyhow::Result<()> {
+    pub fn author(&mut self, uid: &str, bv: String, days: u16) {
         self.scope(bv, days, 0);
-        let user = self
-            .lookup(db, uid)?
-            .ok_or_else(|| anyhow::anyhow!("当前范围没有此用户的发言"))?;
-        self.profile = Some(Profile::scoped(db, &user, days, self.bv.clone())?);
-        self.dirty = false;
-        Ok(())
-    }
-    fn lookup(&self, db: &Store, uid: &str) -> anyhow::Result<Option<User>> {
-        let (from, to) = stats::period(self.days);
-        db.user_in(&self.bv, &from, &to, uid)
+        self.open_profile(uid);
     }
     pub fn suspend(&mut self) {
+        if let Some(p) = &mut self.profile {
+            self.dirty |= p.pending.is_some();
+            p.suspend();
+        }
         if self.pending.take().is_some() {
             self.pager.cancel();
             self.dirty = true;
@@ -176,13 +151,10 @@ impl Directory {
     }
     fn reload(&mut self, db: &Store) -> anyhow::Result<()> {
         self.error.clear();
-        self.suspend();
         self.dirty = false;
-        if let Some(p) = &self.profile {
-            if let Some(user) = self.lookup(db, &p.user.uid)? {
-                return self.profile.as_mut().unwrap().reload(db, &user);
-            }
-            self.profile = None;
+        if let Some(p) = &mut self.profile {
+            p.request(db);
+            return Ok(());
         }
         let (from, to) = stats::period(self.days);
         self.pending = Some(self.pager.request(
@@ -217,6 +189,7 @@ impl Directory {
         db: &Store,
         images: &mut images::Images,
         videos: &[Video],
+        storage: &Storage,
         link: &mut Option<Link>,
     ) {
         if let Err(e) = if self.dirty {
@@ -228,6 +201,9 @@ impl Directory {
         }
         if self.pending.is_some() {
             ui.request_repaint_after(Duration::from_millis(35));
+        }
+        if let Some(p) = &mut self.profile {
+            p.poll();
         }
         let t = ui.theme();
         let mut back = false;
@@ -279,8 +255,8 @@ impl Directory {
                         .icon(Icon::ArrowLeft)
                         .outline()
                         .clicked();
-                    if let Some(p) = &self.profile {
-                        let u = &p.user;
+                    if let Some(h) = self.profile.as_ref().and_then(|p| p.history.as_ref()) {
+                        let u = &h.summary.user;
                         feed::avatar(ui, &u.uid, &u.name, 44);
                         ui.column().w_fill().gap(4).children(|ui| {
                             ui.text(&u.name)
@@ -296,15 +272,11 @@ impl Directory {
                         });
                         ui.column().gap(5).children(|ui| {
                             ui.text(format!(
-                                "{} 个视频   ·   {} 条评论   ·   {} 条回复   ·   {} 获赞",
-                                p.history.videos.len(),
-                                p.history.rows.len(),
-                                p.history
-                                    .rows
-                                    .iter()
-                                    .filter(|r| !r.item.root.is_empty())
-                                    .count(),
-                                p.history.rows.iter().map(|r| r.item.likes).sum::<i64>()
+                                "{} 个视频   ·   共 {} 条   ·   其中回复 {} 条   ·   {} 获赞",
+                                h.summary.videos.len(),
+                                u.total,
+                                u.replies(),
+                                u.likes
                             ))
                             .font_semibold();
                             let period = if self.days == 0 {
@@ -338,8 +310,8 @@ impl Directory {
             return;
         }
         if let Some(profile) = &mut self.profile {
-            ui.key(profile.user.uid.clone(), |ui| {
-                profile.show(ui, db, images, link)
+            ui.key(profile.view.uid.clone(), |ui| {
+                profile.show(ui, db, images, storage, link)
             });
         } else {
             ui.column().fill().px(18).pb(14).children(|ui| {
@@ -570,7 +542,13 @@ impl Directory {
             },
         );
         let previous = self.page;
-        pager(ui, &mut self.page, self.result.matched, "位用户");
+        pager(
+            ui,
+            &mut self.page,
+            self.result.matched,
+            "位用户",
+            &mut self.jump,
+        );
         if previous != self.page {
             self.dirty = true;
             ui.request_repaint_after(Duration::ZERO);
@@ -579,11 +557,16 @@ impl Directory {
             *link = Some(Link::Profile(self.result.rows[i].uid.clone()));
         }
     }
-    pub fn open_profile(&mut self, db: &Store, uid: &str) -> anyhow::Result<()> {
-        if let Some(user) = self.result.rows.iter().find(|u| u.uid == uid) {
-            self.profile = Some(Profile::scoped(db, user, self.days, self.bv.clone())?);
-        }
-        Ok(())
+    pub fn open_profile(&mut self, uid: &str) {
+        self.suspend();
+        self.error.clear();
+        self.dirty = true;
+        self.profile = Some(Profile::new(ProfileView {
+            uid: uid.to_owned(),
+            days: self.days,
+            bv: self.bv.clone(),
+            ..Default::default()
+        }));
     }
 }
 
@@ -652,7 +635,7 @@ fn user_row(ui: &mut Ui<'_>, u: &User, width: f32) -> bool {
     hit.clicked()
 }
 
-fn pager(ui: &mut Ui<'_>, page: &mut usize, count: usize, unit: &str) {
+fn pager(ui: &mut Ui<'_>, page: &mut usize, count: usize, unit: &str, jump: &mut String) {
     let pages = count.div_ceil(PAGE);
     ui.separator();
     ui.row()
@@ -663,6 +646,24 @@ fn pager(ui: &mut Ui<'_>, page: &mut usize, count: usize, unit: &str) {
         .children(|ui| {
             ui.text(format!("共 {count} {unit}")).text_sm().muted();
             ui.spacer();
+            if pages > 2 {
+                ui.text_input(jump)
+                    .w(64)
+                    .aria_label("跳转页码")
+                    .placeholder("页码");
+                let target = target_page(jump, pages);
+                if ui
+                    .button("跳转")
+                    .outline()
+                    .small()
+                    .disabled(target.is_none())
+                    .clicked()
+                    && let Some(n) = target
+                {
+                    *page = n;
+                    jump.clear();
+                }
+            }
             if pages > 1 {
                 if ui
                     .button("上一页")
@@ -689,54 +690,108 @@ fn pager(ui: &mut Ui<'_>, page: &mut usize, count: usize, unit: &str) {
         });
 }
 
-use backend::services::users::history::History;
-struct Profile {
-    insight: bool,
-    history: History,
+fn target_page(text: &str, pages: usize) -> Option<usize> {
+    text.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|p| (1..=pages).contains(p))
+        .map(|p| p - 1)
+}
+
+use backend::services::{
+    comments::Export,
+    users::history::{self, History},
+};
+#[derive(Default, Clone)]
+struct ProfileView {
+    uid: String,
     days: u16,
-    search: String,
-    position: Position,
-    user: User,
     bv: String,
     order: u8,
     page: usize,
+    search: String,
+    position: Position,
+    insight: bool,
+    video_search: String,
+    video_page: usize,
+}
+#[derive(Default)]
+struct Profile {
+    view: ProfileView,
+    history: Option<History>,
+    pager: history::Pager,
+    pending: Option<Task<History>>,
+    scope: history::Scope,
+    error: String,
+    jump: String,
+    video_matches: Vec<usize>,
+    export: Option<Export>,
+    notice: String,
     quote: Option<(usize, anyhow::Result<Option<Row>>)>,
 }
-
 impl Profile {
-    #[cfg(test)]
-    fn new(db: &Store, user: &User) -> anyhow::Result<Self> {
-        Self::scoped(db, user, 0, String::new())
+    fn new(view: ProfileView) -> Self {
+        Self {
+            view,
+            ..Default::default()
+        }
     }
-    fn scoped(db: &Store, user: &User, days: u16, bv: String) -> anyhow::Result<Self> {
-        let mut profile = Self {
-            user: user.clone(),
-            insight: false,
-            history: History::default(),
-            bv,
-            days,
-            search: String::new(),
-            position: Default::default(),
-            order: 0,
-            page: 0,
-            quote: None,
+    fn suspend(&mut self) {
+        if self.pending.take().is_some() {
+            self.pager.cancel();
+            self.error = "已取消查询".into();
+        }
+        if let Some(job) = self.export.take() {
+            job.cancel();
+            self.notice = "已请求取消导出".into();
+        }
+    }
+    fn request(&mut self, db: &Store) {
+        let v = &self.view;
+        let (from, to) = stats::period(v.days);
+        self.scope = history::Scope {
+            author: history::Author {
+                uid: v.uid.clone(),
+                from,
+                to,
+            },
+            bv: v.bv.clone(),
+            term: v.search.clone(),
+            order: v.order,
         };
-        profile.reload(db, user)?;
-        Ok(profile)
-    }
-    fn reload(&mut self, db: &Store, user: &User) -> anyhow::Result<()> {
-        let (from, to) = stats::period(self.days);
-        self.history = History::load(db, &user.uid, &from, &to)?;
-        self.user = user.clone();
-        self.filter();
-        Ok(())
-    }
-    fn filter(&mut self) {
+        self.error.clear();
         self.quote = None;
-        self.history.filter(&self.search, &self.bv, self.order);
-        self.page = self
-            .page
-            .min(self.history.visible.len().saturating_sub(1) / PAGE);
+        self.pending = Some(
+            self.pager
+                .request(db, self.scope.clone(), v.page, v.insight),
+        );
+        self.poll();
+    }
+    fn poll(&mut self) {
+        if let Some(r) = self.pending.as_ref().and_then(Task::poll) {
+            self.pending = None;
+            match r {
+                Ok(h) => {
+                    let changed = self
+                        .history
+                        .as_ref()
+                        .is_none_or(|prev| !std::sync::Arc::ptr_eq(&h.summary, &prev.summary));
+                    self.view.page = h.page;
+                    self.history = Some(h);
+                    if changed {
+                        self.filter_videos();
+                    }
+                }
+                Err(e) => self.error = e.to_string(),
+            }
+        }
+        if let Some(r) = self.export.as_ref().and_then(Export::poll) {
+            self.export = None;
+            self.notice = match r {
+                Ok(path) => path.display().to_string(),
+                Err(e) => e.to_string(),
+            };
+        }
     }
 }
 mod profile;

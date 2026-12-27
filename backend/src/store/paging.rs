@@ -159,11 +159,6 @@ impl Store {
         dir: &Path,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<std::path::PathBuf> {
-        use std::{
-            fs,
-            io::{BufWriter, Write},
-            sync::atomic::Ordering,
-        };
         let base = if q.bv.is_empty() {
             "全部视频"
         } else {
@@ -173,6 +168,21 @@ impl Store {
             base == "全部视频" || parse_bv(base)?.as_str() == base,
             "视频编号无效"
         );
+        let mut stmt = self.0.prepare(&q.sql(false))?;
+        self.write_csv(base, stmt.query(q.values())?, dir, cancelled)
+    }
+    pub(super) fn write_csv(
+        &self,
+        base: &str,
+        mut rows: rusqlite::Rows<'_>,
+        dir: &Path,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::path::PathBuf> {
+        use std::{
+            fs,
+            io::{BufWriter, Write},
+            sync::atomic::Ordering,
+        };
         fs::create_dir_all(dir)?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -183,12 +193,11 @@ impl Store {
         let result = (|| -> Result<()> {
             let mut out = BufWriter::new(file);
             out.write_all(csv(&[]).as_bytes())?;
-            let mut stmt = self.0.prepare(&q.sql(false))?;
             let mut line = String::new();
-            for row in stmt.query_map(q.values(), read_row)? {
+            while let Some(row) = rows.next()? {
                 ensure!(!cancelled.load(Ordering::Relaxed), "已取消导出");
                 line.clear();
-                append_csv(&mut line, &row?);
+                append_csv(&mut line, &read_row(row)?);
                 out.write_all(line.as_bytes())?;
             }
             out.flush()?;

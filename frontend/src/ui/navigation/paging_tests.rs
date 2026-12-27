@@ -105,6 +105,8 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
         (Screen::Tasks, 0),
         (Screen::Tasks, 5),
         (Screen::Users, 0),
+        (Screen::Users, 1),
+        (Screen::Users, 2),
         (Screen::Settings, 2),
         (Screen::Settings, 3),
     ] {
@@ -112,6 +114,18 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
         app.tasks.tab = tab;
         app.data.reset();
         app.switch_screen(screen);
+        if screen == Screen::Users && tab == 1 {
+            let mut extra: store::Page = serde_json::from_value(serde_json::json!({
+                "bv":"BV0000000002","title":"另一段观景台记录","gate":false,"rows":[]
+            }))?;
+            extra.rows = page.rows.clone();
+            app.db.merge(&extra, &mut Default::default())?;
+            app.follow(Link::Profile("43".into()))?;
+            app.users.test_profile_page(false);
+        } else if screen == Screen::Users && tab == 2 {
+            app.follow(Link::Author("43".into(), bv.into(), 0))?;
+            app.users.test_profile_page(true);
+        }
         for (dark, w, h) in [
             (true, 900, 575),
             (false, 1240, 780),
@@ -120,11 +134,19 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
         ] {
             let mut target = cpui::Offscreen::new(w as f32, h as f32, 1.)?;
             let mut ctx = cpui::Context::new(theme(dark));
-            for _ in 0..5 {
+            let start = Instant::now();
+            for frame in 0.. {
                 std::thread::sleep(Duration::from_millis(3));
                 ctx.frame(&mut target, &mut app);
+                if frame >= 4 && (screen != Screen::Users || !app.users.waiting_for_profile()) {
+                    break;
+                }
+                anyhow::ensure!(start.elapsed().as_secs() < 10, "个人详情加载超时");
             }
             assert!(app.error.is_empty(), "{}", app.error);
+            if screen == Screen::Users && tab > 0 {
+                app.users.assert_profile_page(tab == 2);
+            }
             if let Some(dir) = std::env::var_os("FEED_RENDER")
                 && dark == (w == 900)
             {
@@ -145,6 +167,25 @@ fn paged_feed_navigation_and_cancelled_filters() -> Result<()> {
                     image::ColorType::Rgb8,
                 )?;
             }
+        }
+        if screen == Screen::Users && tab > 0 {
+            app.follow(Link::Evidence(bv.into(), "112".into(), "110".into()))?;
+            settle(&mut app)?;
+            assert_eq!(app.comments_view.selected_key().unwrap().1, "112");
+            app.back()?;
+            settle(&mut app)?;
+            let mut target = cpui::Offscreen::new(900., 575., 1.)?;
+            let mut ctx = cpui::Context::new(theme(false));
+            let start = Instant::now();
+            loop {
+                ctx.frame(&mut target, &mut app);
+                if !app.users.waiting_for_profile() {
+                    break;
+                }
+                anyhow::ensure!(start.elapsed().as_secs() < 10, "个人详情恢复超时");
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            app.users.assert_profile_page(tab == 2);
         }
     }
     drop(app);
