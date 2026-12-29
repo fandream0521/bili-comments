@@ -15,6 +15,14 @@
 | 外部数据 | [media.rs](../backend/src/media.rs)、[materials](../backend/src/materials.rs)、[quests.rs](../backend/src/knowledge/quests.rs)、[capture.rs](../backend/src/capture.rs) | 负责协议、下载、解析、限制和格式校验。图片传给窗口时是缩略图像素 |
 | 回复 | [reply](../backend/src/reply)、[replies.rs](../frontend/src/ui/replies.rs) | [原生编辑器](../frontend/src/ui/replies/composer.rs) 负责预览和确认。[人工提交服务](../backend/src/services/publishing.rs) 在账号自己的 WebView2 中访问站内接口。只读检查与一次性确认分离，写入前通过 SQLite 事务占用目标，超时或中断保留占用。自动调度仍只使用演练库 |
 
+## 知识库检索
+
+[检索服务](../backend/src/services/knowledge/search.rs) 复用只读 Worker。每次手动检索在同一 SQLite 快照里读取已审核词表和全文候选。[数据层](../backend/src/store/knowledge/retrieval.rs) 在每路查询限制结果数之前校验身份、共享、已生效版本、视频、章节与过期时间。词表扩展只读本账号已启用的纯文本「检索词表」。精确检索和历史引用仍保留原有资料访问方式。
+
+混合模式融合精确词组、短词、同义词三路 FTS5 排名，每路最多 80 条。按账号、资料、版本和片段号归并，优先完整匹配，再结合加权倒数排名和正文命中数排序。重复片段折叠在展示层，不合并授权或改写引用。新增查询、离开页面、审核或切换身份会丢弃过时任务。[界面](../frontend/src/ui/knowledge/lookup.rs) 从结果中选择原始片段，使用时继续逐条验证引用。
+
+运行 `cargo test --release --offline --locked -p bili-backend services::knowledge::search -- --nocapture` 可比较 10 份合成资料的 50 个固定问题。该测试覆盖格式、权限、排序及词表扩展，不代表真实站点或大型知识库效果。
+
 ## 知识库版本历史
 
 [历史服务](../backend/src/services/knowledge/history.rs) 根据当前账号和资料标识读取版本号、保存时间，选择后才读取该版正文。对比结果保存片段下标，前端滚动和分页不重复计算差异。剧情按节点号匹配。普通资料用相同内容的出现次序配对，再取递增子序列作为对齐位置，避免构造二维比较表。

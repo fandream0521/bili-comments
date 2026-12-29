@@ -125,6 +125,8 @@ pub struct Hit {
     pub quest: Option<u64>,
     pub line: Line,
 }
+pub const GLOSSARY_KEY: &str = "note:检索词表";
+
 pub fn terms(s: &str) -> String {
     let mut tokens = Vec::new();
     let mut last = None;

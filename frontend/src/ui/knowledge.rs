@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::{Context, Result, ensure};
 use backend::materials::{self, Entry, Origin};
+use backend::services::knowledge::search::{Match, Mode, Search};
 use backend::{knowledge::*, reply};
 use std::collections::HashSet;
 mod bulk;
@@ -56,9 +57,15 @@ struct QuestSelection {
 struct Lookup {
     query: String,
     scope: String,
-    hits: Vec<Hit>,
+    mode: Mode,
+    worker: Search,
+    pending: Option<Task<Vec<Match>>>,
+    hits: Vec<Match>,
+    show_repeats: bool,
+    feedback: String,
     focus: Option<Hit>,
 }
+mod lookup;
 #[derive(Default)]
 struct ReviewView {
     current: Option<(Summary, Document)>,
@@ -131,10 +138,14 @@ fn file_source(ui: &mut Ui<'_>, origin: Option<&Origin>, line: Option<usize>) {
 }
 impl Workspace {
     pub(super) fn busy(&self) -> bool {
-        self.job.is_some() || self.reviewing()
+        self.job.is_some() || self.reviewing() || self.lookup.pending.is_some()
     }
     pub(super) fn tick(&mut self, ui: &mut Ui<'_>, db: &mut Store) {
         self.poll_review(ui, db);
+        self.lookup.poll();
+        if self.lookup.pending.is_some() {
+            ui.request_repaint_after(Duration::from_millis(60));
+        }
         if self.job.is_some() {
             if let Err(err) = self.poll(db) {
                 if self.importing.is_some() {
@@ -180,25 +191,40 @@ impl Workspace {
         }
         self.tab = 0;
         self.notice.clear();
-        self.reset_search();
-        self.suggestions(db)?;
+        self.suggestions(db);
         Ok(())
     }
-    fn suggestions(&mut self, db: &Store) -> Result<()> {
+    fn suggestions(&mut self, db: &Store) {
         self.reset_search();
-        self.lookup.hits = db.suggest(&self.owner, &self.writer.path, &self.lookup.scope)?;
-        self.notice = if self.lookup.hits.is_empty() {
-            "未匹配到相关资料，请输入关键词补充检索"
-        } else {
-            "根据目标评论和上文推荐，请核对后选择依据"
+        self.lookup.pending = Some(self.lookup.worker.context(
+            db,
+            &self.owner,
+            &self.writer.path,
+            &self.lookup.scope,
+        ));
+    }
+    fn find(&mut self, db: &Store) {
+        self.lookup.clear();
+        if self.lookup.query.trim().is_empty() {
+            return;
         }
-        .into();
-        Ok(())
+        self.lookup.pending = Some(self.lookup.worker.query(
+            db,
+            &self.owner,
+            self.writer.bv(),
+            &self.lookup.scope,
+            self.lookup.mode,
+            &self.lookup.query,
+        ));
     }
     fn reset_search(&mut self) {
-        self.lookup.hits.clear();
+        self.lookup.clear();
         self.lookup.query.clear();
-        self.lookup.focus = None;
+    }
+    pub(super) fn stop_search(&mut self) {
+        if self.lookup.pending.is_some() {
+            self.lookup.clear();
+        }
     }
     fn cancel(&mut self) {
         self.job = None;
@@ -377,6 +403,9 @@ impl Workspace {
                 };
             });
         });
+        if self.tab != 0 {
+            self.stop_search();
+        }
         result
     }
 }

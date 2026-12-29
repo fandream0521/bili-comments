@@ -20,35 +20,29 @@ impl Workspace {
         let width = (ui.window_size().0 * 0.39).clamp(340., 540.);
         ui.row().fill().gap(14).children(|ui| {
             panel(ui, |ui| {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    let r = ui.text_input(&mut self.lookup.query).icon(Icon::Search).placeholder("关键词，如 安柏 风之翼").w_fill().response();
-                    if r.changed() {
-                        self.lookup.hits.clear();
-                        self.lookup.focus = None;
-                    }
-                    run = r.submitted() || ui.button("查找").primary().clicked();
-                    if !self.writer.path.is_empty() && ui.button("按上文推荐").outline().clicked() {
-                        recommend = true;
-                    }
-                });
-                let mut options = vec![(String::new(), "全部已启用资料".to_owned())];
-                for d in &self.docs {
-                    if d.policy.active && !options.iter().any(|(k, _)| k == &d.chapter) {
-                        options.push((d.chapter.clone(), d.chapter.clone()));
-                    }
-                }
-                if ui.select(&mut self.lookup.scope, &options).w_fill().aria_label("限定章节").changed() {
-                    recommend = self.lookup.query.is_empty() && !self.writer.path.is_empty();
-                    run = !recommend;
-                }
-                if self.lookup.hits.is_empty() {
-                    ui.text(if self.docs.is_empty() {
+                (run, recommend) = self.lookup.controls(ui, &self.docs, !self.writer.path.is_empty());
+                if self.lookup.pending.is_some() {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.spinner();
+                        ui.text("正在检索本机资料…").muted();
+                        if ui.button("停止").small().outline().clicked() { self.lookup.clear(); }
+                    });
+                } else if self.lookup.hits.is_empty() {
+                    ui.text(if !self.lookup.feedback.is_empty() {
+                        &self.lookup.feedback
+                    } else if self.docs.is_empty() {
                         "选择剧情、原神资料，或导入本地文本与数据。审核启用后可以搜索。"
+                    } else if self.lookup.mode == Mode::Hybrid {
+                        "试试「安柏送了什么？」。优先完整匹配，也查短词和个人词表中的同义词。"
                     } else {
-                        "可搜索角色、对白、书名、小节或字段。空格组合关键词，可按分类限制检索范围。"
+                        "用空格分隔关键词，每个词都要命中。可按章节缩小范围。"
                     })
                     .muted()
                     .w_fill();
+                    if self.lookup.mode == Mode::Hybrid {
+                        ui.text("添加同义词　到「文本与数据」新建纯文本「检索词表」，每行一组，如 侦察骑士=安柏，审核启用后生效。")
+                            .w_fill().muted().text_sm();
+                    }
                     if ui.button("导入原神资料").icon(Icon::Layers).outline().clicked() {
                         self.tab = 4;
                     }
@@ -59,19 +53,15 @@ impl Workspace {
                         self.tab = 1;
                     }
                 } else {
-                    ui.row().w_fill().items_center().gap(6).children(|ui| {
-                        ui.text(format!("{} 条结果 · 最多显示 80 条", self.lookup.hits.len())).text_sm().muted();
-                        ui.spacer();
-                        if self.lookup.focus.is_some() && ui.button("返回结果").small().outline().clicked() {
-                            self.lookup.focus = None;
-                        }
-                    });
+                    self.lookup.counts(ui);
                     ui.scroll().fill().gap(12).children(|ui| {
-                        let lines = self.lookup.focus.as_ref().map(std::slice::from_ref).unwrap_or(&self.lookup.hits);
-                        for h in lines {
+                        for (h, reason) in self.lookup.visible() {
                             ui.key((&h.owner, &h.key, h.rev, h.line.id), |ui| {
                                 ui.text(format!("{} · {}", h.chapter, h.title)).text_color(t.accent).w_fill().font_semibold();
                                 ui.text(format!("{}  #{} · v{}", h.line.scene, h.line.id, h.rev)).muted().text_sm().w_fill();
+                                if !reason.is_empty() {
+                                    ui.text(reason).text_sm().muted().w_fill();
+                                }
                                 ui.text(h.line.label()).w_fill().selectable();
                                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                                     source(ui, h.quest);
@@ -230,23 +220,13 @@ impl Workspace {
             return self.pick_role(db, id);
         }
         if recommend {
-            self.suggestions(db)?;
+            self.suggestions(db);
         } else if run {
-            self.lookup.focus = None;
-            self.lookup.hits = db.lookup(
-                &self.owner,
-                self.writer.bv(),
-                &self.lookup.query,
-                &self.lookup.scope,
-                false,
-            )?;
-            self.notice = if self.lookup.hits.is_empty() {
-                "未找到可用资料，请检查关键词、章节或审核状态".into()
-            } else {
-                String::new()
-            };
+            self.find(db);
         }
-        if let Some(h) = new_hit.or(steps) {
+        if self.lookup.pending.is_none()
+            && let Some(h) = new_hit.or(steps)
+        {
             self.lookup.focus = Some(h);
         }
         if let Some(a) = action {

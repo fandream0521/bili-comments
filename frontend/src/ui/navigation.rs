@@ -91,6 +91,9 @@ impl Library {
         });
     }
     fn switch_screen(&mut self, screen: Screen) {
+        if self.nav.screen == Knowledge && screen != Knowledge {
+            self.kb.stop_search();
+        }
         if self.nav.screen == Search && screen != Search {
             self.discover.leave();
         }

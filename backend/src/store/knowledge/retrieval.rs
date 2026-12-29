@@ -1,4 +1,11 @@
 use super::*;
+
+enum Target<'a> {
+    Exact(&'a str),
+    Related(&'a str),
+    Node(&'a Hit, u64),
+}
+
 impl Store {
     pub fn lookup(
         &self,
@@ -28,8 +35,43 @@ impl Store {
         if words.is_empty() {
             return Ok(vec![]);
         }
-        self.hits(user, bv, scope, for_ai, Some(&words.join(" AND ")), None)
+        self.hits(user, bv, scope, for_ai, Target::Exact(&words.join(" AND ")))
     }
+    /// Reuse the same visibility predicate and weighted FTS order for every candidate list.
+    pub(crate) fn related(
+        &self,
+        user: &str,
+        bv: &str,
+        scope: &str,
+        phrases: &[String],
+    ) -> Result<Vec<Hit>> {
+        let words = phrases
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>();
+        if words.is_empty() {
+            return Ok(vec![]);
+        }
+        self.hits(user, bv, scope, false, Target::Related(&words.join(" OR ")))
+    }
+
+    /// The expansion dictionary is a personal search preference, never a shared source.
+    pub(crate) fn glossary(&self, user: &str, bv: &str) -> Result<Option<Document>> {
+        let data: Option<String> = self
+            .0
+            .query_row(
+                "SELECT v.data FROM kb_docs d JOIN kb_versions v
+             ON v.owner=d.owner AND v.doc=d.doc AND v.rev=d.live
+             WHERE d.owner=?1 AND d.doc=?2 AND d.active AND (d.bv='' OR d.bv=?3)
+             AND (d.expires=0 OR d.expires>unixepoch())",
+                params![user, GLOSSARY_KEY, bv],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+
     pub fn suggest(&self, user: &str, rows: &[Row], scope: &str) -> Result<Vec<Hit>> {
         let Some(row) = rows.last() else {
             return Ok(Vec::new());
@@ -71,12 +113,7 @@ impl Store {
         if words.is_empty() {
             return Ok(Vec::new());
         }
-        let fts = words
-            .iter()
-            .map(|s| format!("\"{s}\""))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        let hits = self.hits(user, &row.bv, scope, false, Some(&fts), None)?;
+        let hits = self.related(user, &row.bv, scope, &words)?;
         let mut counts = std::collections::HashMap::new();
         Ok(hits
             .into_iter()
@@ -96,7 +133,7 @@ impl Store {
         id: u64,
         for_ai: bool,
     ) -> Result<Option<Hit>> {
-        Ok(self.hits(user, bv, "", for_ai, None, Some((h, id)))?.pop())
+        Ok(self.hits(user, bv, "", for_ai, Target::Node(h, id))?.pop())
     }
     fn hits(
         &self,
@@ -104,24 +141,25 @@ impl Store {
         bv: &str,
         scope: &str,
         for_ai: bool,
-        fts: Option<&str>,
-        node: Option<(&Hit, u64)>,
+        target: Target<'_>,
     ) -> Result<Vec<Hit>> {
         ensure!(!user.is_empty(), "未选择账号");
         let base = "SELECT c.owner,c.doc,c.rev,c.title,c.chapter,c.quest,c.line,o.origin FROM kb_chunks c JOIN kb_docs d ON d.owner=c.owner AND d.doc=c.doc AND d.live=c.rev LEFT JOIN kb_origins o ON o.owner=c.owner AND o.doc=c.doc AND o.rev=c.rev";
         let filter = " WHERE (d.owner=?1 OR d.reader=?1) AND d.active AND (d.bv='' OR d.bv=?2) AND (d.expires=0 OR d.expires>unixepoch()) AND (?3='' OR c.chapter=?3) AND (?4=0 OR (d.remote AND d.publish))";
-        let sql = if fts.is_some() {
-            format!(
-                "{base} JOIN kb_fts ON kb_fts.rowid=c.rowid {filter} AND kb_fts MATCH ?5 ORDER BY bm25(kb_fts,5,3,1),c.rowid LIMIT 80"
-            )
-        } else {
+        let sql = if matches!(target, Target::Node(..)) {
             format!("{base}{filter} AND c.owner=?5 AND c.doc=?6 AND c.rev=?7 AND c.node=?8")
+        } else {
+            format!(
+                "{base} JOIN kb_fts ON kb_fts.rowid=c.rowid {filter} AND kb_fts MATCH ?5 AND c.doc<>?6 ORDER BY bm25(kb_fts,5,3,1),c.rowid LIMIT 80"
+            )
         };
         let mut q = self.0.prepare_cached(&sql)?;
-        let mut rows = if let Some((h, id)) = node {
-            q.query(params![user, bv, scope, for_ai, h.owner, h.key, h.rev, id])?
-        } else {
-            q.query(params![user, bv, scope, for_ai, fts])?
+        let mut rows = match target {
+            Target::Node(h, id) => {
+                q.query(params![user, bv, scope, for_ai, h.owner, h.key, h.rev, id])?
+            }
+            Target::Exact(fts) => q.query(params![user, bv, scope, for_ai, fts, ""])?,
+            Target::Related(fts) => q.query(params![user, bv, scope, for_ai, fts, GLOSSARY_KEY])?,
         };
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {

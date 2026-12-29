@@ -4,7 +4,7 @@ fn v2_kb_window() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("kb-render-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     let mut db = Store::open(":memory:")?;
-    let d = Document::note("任务资料", "蒙德", "安柏赠送风之翼。");
+    let d = Document::note("任务资料", "蒙德", "安柏赠送风之翼。\n安柏赠送风之翼！");
     db.stage_docs("guest", std::slice::from_ref(&d))?;
     db.review(
         "guest",
@@ -26,11 +26,11 @@ fn v2_kb_window() -> Result<()> {
     app.kb.pick_role(&app.db, -1)?;
     app.kb.writer.origin = Some(app.kb.personas.current().stamp());
     app.kb.writer.body = "看这段任务对白，安柏送的是风之翼。".into();
-    app.kb.lookup.query = "风之翼".into();
-    app.kb.lookup.hits = app
-        .db
-        .lookup("guest", &p.bv, &app.kb.lookup.query, "", false)?;
-    app.kb.writer.refs = app.kb.lookup.hits.clone();
+    app.kb.lookup.query = "安柏送了什么？".into();
+    app.kb.find(&app.db);
+    app.kb.lookup.poll();
+    assert_eq!(app.kb.lookup.visible().count(), 1);
+    app.kb.writer.refs = app.kb.lookup.visible().map(|(h, _)| h.clone()).collect();
     app.kb.view(&app.db, app.kb.docs[0].clone())?;
     app.kb.quests.catalog = catalog(
         serde_json::json!({"quests":[{"id":354,"title":"随风而来的骑士","category":"魔神任务","chapter_title":"捕风的异乡人","lines":33,"status":"has_dialogue"}],"parts":{"354":234}}),
@@ -145,5 +145,49 @@ fn v2_kb_window() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn knowledge_search_discards_stale_results_and_expands_duplicates() -> Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let d = Document::note(
+        "检索测试",
+        "",
+        "安柏送来礼物。\n安柏送来礼物！\n旅行者抵达。",
+    );
+    db.stage_docs("guest", std::slice::from_ref(&d))?;
+    db.review(
+        "guest",
+        &d.key(),
+        1,
+        &Policy {
+            active: true,
+            ..Default::default()
+        },
+    )?;
+    let mut ws = Workspace::default();
+    ws.init(&db, "guest")?;
+    ws.lookup.query = "旅行者".into();
+    ws.find(&db);
+    ws.stop_search();
+    ws.lookup.poll();
+    assert!(ws.lookup.hits.is_empty());
+    ws.lookup.query = "安柏".into();
+    ws.find(&db);
+    ws.lookup.poll();
+    assert_eq!(ws.lookup.visible().count(), 1);
+    ws.lookup.show_repeats = true;
+    assert_eq!(ws.lookup.visible().count(), 2);
+    ws.lookup.focus = Some(ws.lookup.hits[0].hit.clone());
+    ws.lookup.query = "词".repeat(257);
+    ws.find(&db);
+    ws.lookup.poll();
+    assert!(!ws.lookup.feedback.is_empty() && ws.lookup.visible().next().is_none());
+    ws.lookup.query = "安柏".into();
+    ws.find(&db);
+    ws.init(&db, "22")?;
+    ws.lookup.poll();
+    assert!(ws.lookup.hits.is_empty() && ws.lookup.query.is_empty());
     Ok(())
 }
