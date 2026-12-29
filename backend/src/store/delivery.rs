@@ -64,6 +64,22 @@ impl Store {
         Ok(())
     }
 
+    pub fn revise_manual(&self, p: &Proof, body: &str) -> Result<Proof> {
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        ensure!(
+            self.check_draft(&p.owner, &p.bv, &p.id)? == *p,
+            "草稿已变化，请刷新"
+        );
+        ensure!(!body.trim().is_empty(), "回复内容不能为空");
+        tx.execute(
+            "UPDATE reply_drafts SET body=? WHERE owner=? AND bv=? AND id=?",
+            params![body, &p.owner, &p.bv, &p.id],
+        )?;
+        let proof = self.check_draft(&p.owner, &p.bv, &p.id)?;
+        tx.commit()?;
+        Ok(proof)
+    }
+
     pub fn check_draft(&self, owner: &str, bv: &str, id: &str) -> Result<Proof> {
         let (path, complete) = reply::context(self, bv, id)?;
         ensure!(complete, "上文不完整，请补齐后再核对");
@@ -108,7 +124,7 @@ impl Store {
         })
     }
 
-    // Only the isolated rehearsal harness invokes the following methods.
+    // Shared by explicit manual confirmation and the isolated rehearsal database.
     pub(crate) fn claim(
         &self,
         p: &Proof,
@@ -186,7 +202,7 @@ impl Store {
         if state == "restricted" {
             self.set_block(Some(&policy::Block {
                 bv,
-                reason: "模拟发布受限".into(),
+                reason: "评论发布受限".into(),
             }))?;
             self.pause_replies(true)?;
         }
@@ -256,5 +272,37 @@ fn v2_restore_scope_and_reapproval() -> Result<()> {
     db.restore(&dir, &old)?;
     assert!(db.delivery_blocked("23", "BV1pjmDznE1N", "12")?);
     db.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn native_reply_archive_and_guard() -> Result<()> {
+    let db = Store::open(":memory:")?;
+    let bv = "BV0000000001";
+    db.0.execute_batch(
+        "INSERT INTO videos VALUES('BV0000000001','样例',1,0);
+        INSERT INTO comments VALUES('BV0000000001','10','42','测试','原文','','','今天',0);",
+    )?;
+    let version = reply::version(&reply::context(&db, bv, "10")?.0);
+    db.save_reply("23", (bv, "10"), "第一版", &[], &version, None)?;
+    let original = db.check_draft("23", bv, "10")?;
+    let revised = db.revise_manual(&original, "第二版")?;
+    assert!(db.revise_manual(&original, "旧窗口").is_err());
+    assert!(db.revise_manual(&revised, "").is_err());
+    assert!(db.claim(&original, 100, |_| Ok(())).is_err());
+    let seq = db.claim(&revised, 100, |_| Ok(()))?;
+    assert!(db.claim(&revised, 101, |_| Ok(())).is_err());
+    assert!(
+        db.save_reply("23", (bv, "10"), "覆盖", &[], &version, None)
+            .is_err()
+    );
+    db.finish_attempt(seq, &Delivery::Sent("102".into()))?;
+    assert_eq!(db.inbox("23", "", 1, 0)?.0, 0);
+    assert_eq!(db.inbox("24", "", 4, 0)?.0, 0);
+    let (_, archive) = db.inbox("23", "", 4, 0)?;
+    assert_eq!(archive[0].draft, "第二版");
+    assert_eq!(archive[0].delivery.as_ref().unwrap().1, "102");
+    assert!(db.mark_handled("23", bv, "10", false).is_err());
+    assert!(db.check_draft("23", bv, "10").is_err());
     Ok(())
 }

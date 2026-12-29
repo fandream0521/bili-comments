@@ -1,8 +1,10 @@
 use super::*;
+mod composer;
 use anyhow::{Context, Result, ensure};
 use backend::reply::schedule::{self, CASES, MONDAY, Preview, Rules, WEEK, clock};
 use backend::reply::send;
 use backend::store::replies::{Entry, PAGE};
+pub(super) use composer::Composer;
 
 #[derive(Default)]
 pub(super) struct Center {
@@ -44,6 +46,7 @@ impl Library {
             .current()
             .map(|a| a.identity.name.as_str())
             .unwrap_or("");
+        let can_open = !self.maintenance_busy() && self.collection.blocked.is_none();
         let c = &mut self.replies;
         if let Err(e) = c.load(&self.db, &owner, name) {
             let danger = ui.theme().danger;
@@ -92,7 +95,7 @@ impl Library {
                     .muted();
                     if ui
                         .button(if c.paused {
-                            "恢复模拟"
+                            "恢复回复"
                         } else {
                             "暂停全部"
                         })
@@ -137,10 +140,17 @@ impl Library {
                     );
                 } else {
                     ui.key(c.tab, |ui| {
-                        result = c.inbox(ui, &self.db, &mut self.nav.link);
+                        result = c.inbox(ui, &self.db, &mut self.nav.link, can_open);
                     });
                 }
             });
+        if let Some(proof) = c.checked.take() {
+            result = (|| {
+                self.session.editor = Some(Composer::new(&self.db, proof, c.name.clone())?);
+                ui.request_repaint_after(Duration::ZERO);
+                Ok(())
+            })();
+        }
         if let Err(e) = result {
             c.message = e.to_string();
             ui.request_repaint_after(Duration::ZERO);
@@ -206,21 +216,26 @@ impl Center {
         self.selected = 0;
         self.dirty = true;
     }
-    fn inbox(&mut self, ui: &mut Ui<'_>, db: &Store, link: &mut Option<Link>) -> Result<()> {
+    fn inbox(
+        &mut self,
+        ui: &mut Ui<'_>,
+        db: &Store,
+        link: &mut Option<Link>,
+        can_open: bool,
+    ) -> Result<()> {
         let t = ui.theme();
         let guest = self.owner == "guest";
         let mut scan = false;
         let mut skip = None;
         let mut inspect = false;
-        let mut copy = false;
         let mut handled = None;
         let drafts = matches!(self.tab, 1 | 4);
         ui.row().w_fill().items_center().gap(12).children(|ui| {
             if drafts {
                 ui.text(if self.tab == 4 {
-                    "仅记录你的本机标记，没有平台回执。撤销后回到我的草稿。"
+                    "显示本机标记、站点回执与待核实记录。仅手动标记可以撤销。"
                 } else {
-                    "在本机核对草稿后，可复制并打开视频。请自行确认浏览器账号和目标楼层。"
+                    "在「编辑与发送」中核对账号、原文和楼层。只有点「确认公开发送」才会提交。"
                 })
                 .text_sm()
                 .muted()
@@ -321,7 +336,9 @@ impl Center {
                     ui.badge(if self.tab == 1 {
                         "本机草稿"
                     } else if self.tab == 4 {
-                        "手动标记"
+                        match entry.delivery.as_ref().map(|d|d.0.as_str()){
+                            Some("sent")=>"站点已接收",Some("handled")=>"手动标记",_=>"结果待核实"
+                        }
                     } else if self.tab == 2 {
                         "已跳过"
                     } else {
@@ -349,38 +366,23 @@ impl Center {
                                 .text_color(t.accent)
                                 .font_semibold();
                             ui.text(&entry.draft).w_fill().selectable();
+                            if let Some((state,id,stamp))=&entry.delivery{
+                                ui.text(format!("{}  ·  {}",stamp,match state.as_str(){
+                                    "sent"=>format!("回复 ID {id} · 公开可见性以站点为准"),
+                                    "handled"=>"本机标记".into(),
+                                    _=>"请核对原讨论，勿重复提交".into()
+                                })).text_sm().muted().w_fill().selectable();
+                            }
                         } else {
                             ui.text("本机昵称匹配 · 提及身份与来源未核验，仅供手动处理。").text_sm().muted().w_fill();
                         }
                     });
                 });
-                if let Some(p) = &self.checked {
-                    ui.column().w_fill().gap(5).p(10).rounded(8).bg(t.muted).children(|ui| {
-                        ui.text(format!("本机检查通过 · {} 字 · {} 条引用", p.body.chars().count(), p.refs.len()))
-                            .font_semibold()
-                            .text_color(t.accent)
-                            .w_fill();
-                        ui.text(format!("主楼 {} · 回复目标 {} · 站内状态待核实", p.root, p.id)).text_sm().muted().w_fill();
-                    });
-                    ui.row().w_fill().gap(6).children(|ui| {
-                        if ui.button("返回").small().ghost().clicked() {
-                            self.checked = None;
-                        }
-                        ui.spacer();
-                        if ui.button("我已处理").small().outline().clicked() {
-                            handled = Some(true);
-                        }
-                        if ui.button("复制并打开视频").primary().small().clicked() {
-                            copy = true;
-                        }
-                    });
-                    return;
-                }
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     if !drafts && ui.button(if self.tab == 2 { "恢复" } else { "跳过" }).ghost().clicked() {
                         skip = Some(self.tab == 0);
                     }
-                    if self.tab == 4 && ui.button("撤销标记").outline().clicked() {
+                    if entry.delivery.as_ref().is_some_and(|d|d.0=="handled") && ui.button("撤销标记").outline().clicked() {
                         handled = Some(false);
                     }
                     if self.tab == 1 && ui.button("我已处理").small().ghost().clicked() {
@@ -393,33 +395,25 @@ impl Center {
                     if self.tab != 4 && ui.button(if self.tab == 1 { "继续编辑" } else { "查证与回复草稿" }).outline().clicked() {
                         *link = Some(Link::Draft(row.bv.clone(), c.id.clone()));
                     }
-                    if self.tab == 1 && ui.button("发布前检查").primary().clicked() {
+                    if self.tab == 1 && ui.button("编辑与发送").primary()
+                        .tooltip("请先登录，暂停、受限或有后台任务时不可用")
+                        .disabled(guest || self.paused || !can_open).clicked() {
                         inspect = true;
                     }
                 });
             });
         });
-        if inspect || copy || handled.is_some() {
+        if inspect || handled.is_some() {
             let entry = &self.rows[self.selected];
             let row = &entry.target;
-            if inspect || copy {
-                let prior = self.checked.take();
+            if inspect {
                 let proof = db.check_draft(&self.owner, &row.bv, &row.item.id)?;
                 ensure!(
                     entry.draft == proof.body && row.item.uid == proof.author,
                     "正文或作者发生变化，请刷新草稿"
                 );
-                if copy {
-                    ensure!(prior.as_ref() == Some(&proof), "确认内容已变化，请重新检查");
-                    ui.copy_text(&proof.body);
-                    self.checked = Some(proof);
-                    video_link::open(&row.bv)?;
-                    self.message =
-                        "已复制并打开视频，程序没有发送评论。处理完毕后可手动标记。".into();
-                } else {
-                    self.message.clear();
-                    self.checked = Some(proof);
-                }
+                self.message.clear();
+                self.checked = Some(proof);
             } else if let Some(done) = handled {
                 db.mark_handled(&self.owner, &row.bv, &row.item.id, done)?;
                 self.message = if done {
@@ -515,7 +509,7 @@ impl Center {
                         ui.text("选择左侧场景并运行，查看检查结果和模拟调用次数。").w_fill();
                     }
                     ui.text("超时后先核对回执。若仍无法确定结果，保留目标占用，避免重复处理。").muted().w_fill();
-                    ui.text("真实发布权限未核实。需要实际回复时，请在「我的草稿」检查并复制正文。").muted().w_fill();
+                    ui.text("演练不发送。真实发送入口在「我的草稿 → 编辑与发送」。").muted().w_fill();
                 });
             });
         });

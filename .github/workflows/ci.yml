@@ -36,6 +36,7 @@ jobs:
           cargo clippy --workspace --all-targets --locked --offline -- -D warnings
           cargo test --workspace --release --locked --offline
           node tests/read-media.cjs
+          node tests/publishing.cjs
           if ($env:RELEASE_TAG) { node tests/architecture.cjs $env:RELEASE_TAG }
           else { node tests/architecture.cjs }
           cargo build -p bili-comments --release --locked --offline

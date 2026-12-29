@@ -13,7 +13,7 @@
 | 业务流程 | [services](../backend/src/services) | 评论查询、用户筛选、统计、知识导入、审核、草稿校验、分类和存储目录 |
 | 数据持久化 | [store.rs](../backend/src/store.rs)、[store](../backend/src/store) | 封装连接、SQL、事务、版本、权限、索引与备份 |
 | 外部数据 | [media.rs](../backend/src/media.rs)、[materials](../backend/src/materials.rs)、[quests.rs](../backend/src/knowledge/quests.rs)、[capture.rs](../backend/src/capture.rs) | 负责协议、下载、解析、限制和格式校验。图片传给窗口时是缩略图像素 |
-| 回复 | [reply](../backend/src/reply)、[replies.rs](../frontend/src/ui/replies.rs) | 后端处理上下文、调度和演练规则，前端提供表单和预览。本次未启用真实自动发送 |
+| 回复 | [reply](../backend/src/reply)、[replies.rs](../frontend/src/ui/replies.rs) | [原生编辑器](../frontend/src/ui/replies/composer.rs) 负责预览和确认。[人工提交服务](../backend/src/services/publishing.rs) 在账号自己的 WebView2 中访问站内接口。只读检查与一次性确认分离，写入前通过 SQLite 事务占用目标，超时或中断保留占用。自动调度仍只使用演练库 |
 
 ## 新功能放在哪里
 

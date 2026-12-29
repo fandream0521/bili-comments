@@ -148,7 +148,7 @@ fn dispatch(
     Ok(outcome)
 }
 
-// There is deliberately no network implementation. All inputs here belong to a disposable fixture.
+// This rehearsal publisher only runs with a disposable fixture.
 struct Mock {
     calls: Cell<usize>,
     case: usize,

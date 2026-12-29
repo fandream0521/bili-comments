@@ -57,7 +57,14 @@
       sent.set(node,fingerprint);
     }
   };
-  const threads = [...page.querySelectorAll("bili-comment-thread-renderer")];
+  const scope = /*discussion*/null;
+  const threads = [...page.querySelectorAll("bili-comment-thread-renderer")].filter(t => {
+    if (!scope) return true;
+    const d = t.shadowRoot?.querySelector("bili-comment-renderer")?.data;
+    return d && id(d.rpid_str || d.rpid) === scope.id &&
+      id(d.member?.mid || d.mid) === scope.author && d.content?.message === scope.text;
+  });
+  if (scope && threads.length !== 1) return null;
   const first = threads[0]?.shadowRoot?.querySelector("bili-comment-renderer")?.data;
   const aid = id(info?.aid || first?.oid);
   if (festival && (!aid || first?.type !== 1)) return null;
@@ -172,7 +179,7 @@
       action=/^\d+$/.test(btn.textContent.trim())?"核对楼中楼断点":btn.textContent.trim()==="下一页"?"翻看楼中楼":"展开楼中楼";
     } else if (pending) {
       action="等待回复加载";
-    } else {
+    } else if (!scope) {
       threads.at(-1).scrollIntoView({block:"center"});
       action="加载后续评论";
     }

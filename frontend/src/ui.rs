@@ -117,6 +117,7 @@ struct Session {
     confirm_remove: Option<i64>,
     account_notice: String,
     recent: settings::Recent,
+    editor: Option<replies::Composer>,
 }
 struct Refresh {
     last_redraw: std::time::Instant,
@@ -176,6 +177,7 @@ impl Library {
                 confirm_remove: None,
                 account_notice: String::new(),
                 recent: Default::default(),
+                editor: None,
             },
             redraw: Refresh {
                 last_redraw: std::time::Instant::now(),
@@ -215,6 +217,9 @@ impl App for Library {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         if self.compacting(ui) {
+            return;
+        }
+        if self.manual_reply_window(ui) {
             return;
         }
         self.tick(ui);

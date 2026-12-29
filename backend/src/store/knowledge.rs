@@ -258,6 +258,7 @@ impl Store {
             .map(|h| (&h.owner, &h.key, h.rev, h.line.id))
             .collect();
         let tx = self.0.unchecked_transaction()?;
+        ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM reply_guard WHERE owner=? AND bv=? AND id=? AND state IN ('sending','sent','unknown'))",params![user,bv,id],|r|r.get::<_,bool>(0))?,"已提交或待核实的回复不能覆盖");
         tx.execute(
             "INSERT OR REPLACE INTO reply_drafts VALUES(?,?,?,?,?,?)",
             params![user, bv, id, body, serde_json::to_string(&keys)?, context],

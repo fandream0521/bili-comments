@@ -4,6 +4,7 @@ pub mod classification;
 pub mod comments;
 pub mod coverage;
 pub mod knowledge;
+pub mod publishing;
 pub mod review;
 pub mod statistics;
 pub mod storage;

@@ -21,6 +21,7 @@ pub struct Entry {
     pub target: Row,
     pub parent: Option<Row>,
     pub draft: String,
+    pub delivery: Option<(String, String, String)>,
     pub role: Option<roles::Stamp>,
 }
 impl Store {
@@ -99,9 +100,9 @@ impl Store {
     ) -> Result<(usize, Vec<Entry>)> {
         let drafts = matches!(tab, 1 | 4);
         let from = if tab == 4 {
-            "FROM reply_drafts d JOIN comments c ON c.bv=d.bv AND c.id=d.id JOIN videos v ON v.bv=c.bv JOIN reply_guard g ON g.owner=d.owner AND g.bv=d.bv AND g.id=d.id WHERE d.owner=?1 AND g.state='handled'"
+            "FROM reply_drafts d JOIN comments c ON c.bv=d.bv AND c.id=d.id JOIN videos v ON v.bv=c.bv JOIN reply_guard g ON g.owner=d.owner AND g.bv=d.bv AND g.id=d.id WHERE d.owner=?1"
         } else if tab == 1 {
-            "FROM reply_drafts d JOIN comments c ON c.bv=d.bv AND c.id=d.id JOIN videos v ON v.bv=c.bv WHERE d.owner=?1 AND trim(d.body)<>'' AND NOT EXISTS(SELECT 1 FROM reply_guard g WHERE g.owner=d.owner AND g.bv=d.bv AND g.id=d.id AND g.state='handled')"
+            "FROM reply_drafts d JOIN comments c ON c.bv=d.bv AND c.id=d.id JOIN videos v ON v.bv=c.bv WHERE d.owner=?1 AND trim(d.body)<>'' AND NOT EXISTS(SELECT 1 FROM reply_guard g WHERE g.owner=d.owner AND g.bv=d.bv AND g.id=d.id)"
         } else {
             "FROM reply_candidates x JOIN comments c ON c.bv=x.bv AND c.id=x.id JOIN videos v ON v.bv=c.bv
             JOIN reply_scans s ON s.owner=x.owner LEFT JOIN reply_drafts d ON d.owner=x.owner AND d.bv=x.bv AND d.id=x.id
@@ -130,7 +131,13 @@ impl Store {
             let target = read_row(row)?;
             let role = self.draft_role(owner, &target.bv, &target.item.id)?;
             let parent = self.find(&target.bv, &target.item.parent)?;
+            let delivery = if tab == 4 {
+                self.0.query_row("SELECT state,receipt,datetime(stamp,'unixepoch','+8 hours') FROM reply_guard WHERE owner=? AND bv=? AND id=?",params![owner,target.bv,target.item.id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?
+            } else {
+                None
+            };
             entries.push(Entry {
+                delivery,
                 parent,
                 target,
                 draft: row.get(11)?,

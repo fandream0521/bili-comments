@@ -268,9 +268,9 @@ impl Library {
             card(ui, |ui| {
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.heading("回复权限");
-                    ui.badge("仅模拟");
+                    ui.badge("自动回复仅模拟");
                 });
-                ui.text("可在评论详情查证、写草稿并复制。当前未启用站内提及通知、在线核验和发布。")
+                ui.text("可在「回复中心」核对草稿并确认公开发送。未启用提及通知与自动发布。")
                     .muted()
                     .w_fill();
                 if ui.button("预览自动回复规则").outline().clicked() {

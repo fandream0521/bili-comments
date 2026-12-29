@@ -66,12 +66,17 @@ fn v2_mention_window() -> Result<()> {
                 app.replies.outcome = Some(send::rehearse(1)?);
             }
             if tab == 7 {
-                app.replies.checked = Some(app.db.check_draft(uid, &p.bv, "13")?);
+                app.session.editor = Some(Composer::new(
+                    &app.db,
+                    app.db.check_draft(uid, &p.bv, "13")?,
+                    name.to_owned(),
+                )?);
             }
             let mut ctx = cpui::Context::new(theme(dark));
             for _ in 0..3 {
                 ctx.frame(&mut target, &mut app);
             }
+            app.session.editor = None;
             if tab == 0 {
                 assert_eq!(app.replies.count, 2);
                 assert_eq!(app.replies.rows[0].parent.as_ref().unwrap().item.id, "11");

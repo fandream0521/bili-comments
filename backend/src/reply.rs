@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 pub mod events;
+pub mod manual;
 pub mod schedule;
 pub mod send;
 #[derive(Default, Clone, Copy)]

@@ -114,3 +114,23 @@ const beforeCheck=clicks;
 assert.equal(runInNewContext(code.replace("/*check*/false","true"),context).rows.length,0);
 assert.equal(clicks,beforeCheck);
 console.log("通过：逐页保存断点、重叠页核验、变动回退、访问检查不翻页");
+
+// Scoping a read to one discussion must not collect or paginate other threads.
+page.host = {};
+const scope = {id:"11",author:"1",text:main.data.content.message};
+const scoped = t => runInNewContext(code.replace("/*discussion*/null", JSON.stringify(t)), context);
+const other = {shadowRoot:{querySelector:s => {
+  assert.equal(s, "bili-comment-renderer", "不得展开无关楼层");
+  return make({...main.data, rpid:999});
+}}, scrollIntoView(){assert.fail("不得翻到其他主评论");}};
+page.querySelectorAll = () => [other, thread];
+main.data.rcount = 2;
+children = ids(201,202);
+const one = scoped(scope);
+assert.equal(one.rows.map(c=>c.id).join(","), "11,201,202");
+assert.equal(one.action, "");
+assert.equal(scoped({...scope, author:"2"}),null);
+assert.equal(scoped({...scope, text:"已改动"}),null);
+page.querySelectorAll = () => [thread,thread];
+assert.equal(scoped(scope), null);
+console.log("通过：限定单楼、排除无关回复、拒绝作者或原文变化与重复目标");
