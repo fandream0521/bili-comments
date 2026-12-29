@@ -74,15 +74,51 @@ fn v2_kb_window() -> Result<()> {
         ));
     }
     app.db.stage_docs("guest", &pending)?;
+    let title = "蒙德 · 任务笔记";
+    app.db.stage_docs(
+        "guest",
+        &[Document::note(
+            title,
+            "线索",
+            "抵达城门。\n向导在广场附近。",
+        )],
+    )?;
+    app.db.review(
+        "guest",
+        &format!("note:{title}"),
+        1,
+        &Policy {
+            active: true,
+            ..Default::default()
+        },
+    )?;
+    app.db.stage_docs(
+        "guest",
+        &[
+            Document::note(title, "线索", "抵达城门。\n向导在城门附近。"),
+            Document::note(
+                title,
+                "线索",
+                "抵达城门。\n向导在城门右侧。\n交谈后获得下一条线索。",
+            ),
+        ],
+    )?;
     app.kb.docs = app.db.documents("guest")?;
     app.kb.view(&app.db, app.kb.docs[0].clone())?;
     app.kb.notice.clear();
     app.kb.local.format = 2;
     for (dark, width, height) in [(false, 1240, 780), (true, 900, 575)] {
         let mut target = cpui::Offscreen::new(width as f32, height as f32, 1.)?;
-        for tab in 0..=7 {
+        for tab in 0..=9 {
             let mut ctx = cpui::Context::new(theme(dark));
-            app.kb.tab = if tab == 7 { 1 } else { tab.min(5) };
+            app.kb.tab = if tab >= 7 { 1 } else { tab.min(5) };
+            app.kb.review.history = None;
+            if tab >= 8 {
+                app.kb.open_history(&app.db)?;
+                let h = app.kb.review.history.as_mut().unwrap();
+                assert_eq!(h.data.chosen(), 2);
+                h.confirming = tab == 9;
+            }
             app.kb.bulk.test_preview(&app.kb.docs, tab == 7);
             app.kb.personas.test_edit(tab == 6);
             for _ in 0..3 {

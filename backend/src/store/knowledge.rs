@@ -26,6 +26,29 @@ pub fn init(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS reply_drafts(owner TEXT,bv TEXT,id TEXT,body TEXT,refs TEXT,context TEXT,PRIMARY KEY(owner,bv,id));")?;
     Ok(())
 }
+mod versions;
+fn append_version(
+    tx: &Connection,
+    owner: &str,
+    key: &str,
+    rev: i64,
+    d: &Document,
+    raw: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO kb_versions(owner,doc,rev,data) VALUES(?,?,?,?)",
+        params![owner, key, rev, raw],
+    )?;
+    if let Some(o) = &d.origin {
+        tx.execute(
+            "INSERT INTO kb_origins VALUES(?,?,?,?)",
+            params![owner, key, rev, serde_json::to_string(o)?],
+        )?;
+    }
+    tx.execute("INSERT INTO kb_docs(owner,doc,title,chapter,head,qty) VALUES(?,?,?,?,?,?) ON CONFLICT(owner,doc) DO UPDATE SET head=excluded.head,title=excluded.title,chapter=excluded.chapter,qty=excluded.qty",params![owner,key,d.title,d.chapter,rev,d.lines.len()])?;
+    Ok(())
+}
+
 impl Store {
     pub fn stage_docs(&mut self, owner: &str, docs: &[Document]) -> Result<usize> {
         ensure!(!owner.is_empty(), "账号未确定");
@@ -55,17 +78,7 @@ impl Store {
                 }
             }
             let rev = old.map_or(1, |(v, _)| v + 1);
-            tx.execute(
-                "INSERT INTO kb_versions(owner,doc,rev,data) VALUES(?,?,?,?)",
-                params![owner, key, rev, raw],
-            )?;
-            if let Some(o) = &d.origin {
-                tx.execute(
-                    "INSERT INTO kb_origins VALUES(?,?,?,?)",
-                    params![owner, key, rev, serde_json::to_string(o)?],
-                )?;
-            }
-            tx.execute("INSERT INTO kb_docs(owner,doc,title,chapter,head,qty) VALUES(?,?,?,?,?,?) ON CONFLICT(owner,doc) DO UPDATE SET head=excluded.head,title=excluded.title,chapter=excluded.chapter,qty=excluded.qty",params![owner,key,d.title,d.chapter,rev,d.lines.len()])?;
+            append_version(&tx, owner, &key, rev, d, &raw)?;
             changed += 1;
         }
         tx.commit()?;

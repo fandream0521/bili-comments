@@ -15,6 +15,12 @@
 | 外部数据 | [media.rs](../backend/src/media.rs)、[materials](../backend/src/materials.rs)、[quests.rs](../backend/src/knowledge/quests.rs)、[capture.rs](../backend/src/capture.rs) | 负责协议、下载、解析、限制和格式校验。图片传给窗口时是缩略图像素 |
 | 回复 | [reply](../backend/src/reply)、[replies.rs](../frontend/src/ui/replies.rs) | [原生编辑器](../frontend/src/ui/replies/composer.rs) 负责预览和确认。[人工提交服务](../backend/src/services/publishing.rs) 在账号自己的 WebView2 中访问站内接口。只读检查与一次性确认分离，写入前通过 SQLite 事务占用目标，超时或中断保留占用。自动调度仍只使用演练库 |
 
+## 知识库版本历史
+
+[历史服务](../backend/src/services/knowledge/history.rs) 根据当前账号和资料标识读取版本号、保存时间，选择后才读取该版正文。对比结果保存片段下标，前端滚动和分页不重复计算差异。剧情按节点号匹配。普通资料用相同内容的出现次序配对，再取递增子序列作为对齐位置，避免构造二维比较表。
+
+[恢复事务](../backend/src/store/knowledge/versions.rs) 在写入前核对最新版本、已审核版本与预览内容。沿用导入路径追加正文、来源和最新版本指针，不修改已审核版本、授权或检索索引。继续使用已有知识库表与备份流程。
+
 ## 新功能放在哪里
 
 页面只需读写一项已有数据时，可以调用后端公开的 Store 方法。涉及多个数据源、跨表约束、网络请求或多步处理时，将流程放在 backend/src/services。后端接收普通 Rust 值并返回数据、错误或任务。前端负责用户确认、展示文案和刷新。数据库连接和网络客户端留在后端。

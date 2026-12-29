@@ -1,6 +1,10 @@
 use super::*;
 impl Workspace {
     pub(super) fn manage(&mut self, ui: &mut Ui<'_>, db: &mut Store) -> Result<()> {
+        if self.review.history.is_some() {
+            return self.history_page(ui, db);
+        }
+        let mut history_open = false;
         let t = ui.theme();
         let mut open = None;
         let mut batch = false;
@@ -37,6 +41,7 @@ impl Workspace {
                 };
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.text(&doc.title).font_bold().text_size(18).w_fill().truncate();
+                    history_open=ui.button("版本历史").small().outline().disabled(self.job.is_some()).clicked();
                     source(ui, doc.quest);
                     file_source(ui, doc.origin.as_ref(), None);
                     if doc.quest.is_none() && !doc.origin.as_ref().is_some_and(Origin::online) && ui.button("编辑").outline().small().clicked() {
@@ -53,7 +58,7 @@ impl Workspace {
                     .w_fill()
                     .truncate();
                 let per_page = 30;
-                let extent = doc.lines.len().max(self.review.old.as_ref().map_or(0, |d| d.lines.len()));
+                let extent = self.review.old.as_ref().map_or(doc.lines.len(), |(_,diff)|diff.rows(false).len());
                 let pages = extent.div_ceil(per_page).max(1);
                 if pages > 1 {
                     ui.row().w_fill().items_center().gap(9).children(|ui| {
@@ -81,31 +86,9 @@ impl Workspace {
                         ui.text("剩余有效天数 · 0 表示已过期，留空长期有效").text_sm().muted().w_fill();
                         ui.text_input(&mut self.review.expiry).w_fill().placeholder("长期有效");
                         ui.separator();
-                        if let Some(old) = &self.review.old {
-                            let prev: std::collections::HashMap<_, _> = old.lines.iter().map(|l| (l.id, l)).collect();
-                            let ids: HashSet<_> = doc.lines.iter().map(|l| l.id).collect();
-                            ui.text(format!(
-                                "与 v{} 对比 · 新增或变更 {} 条，删除 {} 条",
-                                s.head - 1,
-                                doc.lines.iter().filter(|l| prev.get(&l.id).copied() != Some(l)).count(),
-                                old.lines.iter().filter(|l| !ids.contains(&l.id)).count()
-                            ))
-                            .text_color(t.accent)
-                            .w_fill();
-                            for l in old.lines.iter().skip(skip).take(per_page) {
-                                if !ids.contains(&l.id) {
-                                    ui.text(format!("已删 · {}", l.label())).muted().w_fill();
-                                }
-                            }
-                            for l in doc.lines.iter().skip(skip).take(per_page) {
-                                if let Some(v) = prev.get(&l.id)
-                                    && *v != l
-                                {
-                                    ui.text(format!("旧版 · {}", v.label())).w_fill().muted();
-                                }
-                                let color = if prev.get(&l.id).copied() == Some(l) { t.foreground } else { t.accent };
-                                ui.text(l.label()).w_fill().text_color(color).selectable();
-                            }
+                        if let Some((old,diff)) = &self.review.old {
+                            ui.text(format!("与 v{} 对比 · {}",s.head-1,history::counts(diff))).text_color(t.accent).w_fill();
+                            history::show_rows(ui,old,doc,&diff.rows(false)[skip..(skip+per_page).min(extent)]);
                         } else {
                             for l in doc.lines.iter().skip(skip).take(per_page) {
                                 ui.text(l.label()).w_fill().selectable();
@@ -120,6 +103,11 @@ impl Workspace {
                 });
             });
         });
+        if history_open {
+            self.open_history(db)?;
+            ui.request_repaint_after(Duration::ZERO);
+            return Ok(());
+        }
         if batch {
             self.begin_review(db)?;
             ui.request_repaint_after(Duration::ZERO);
@@ -185,6 +173,7 @@ impl Workspace {
         } else {
             self.review.current = None;
             self.review.old = None;
+            self.review.history = None;
         }
         Ok(())
     }

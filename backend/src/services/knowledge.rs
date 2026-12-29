@@ -1,4 +1,5 @@
 //! Knowledge acquisition and draft validation. An import is bound to its starting account.
+pub mod history;
 use super::{analysis::Model, tasks::Task};
 use crate::{
     ai,

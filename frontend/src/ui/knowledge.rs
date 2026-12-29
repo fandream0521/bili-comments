@@ -5,6 +5,7 @@ use backend::{knowledge::*, reply};
 use std::collections::HashSet;
 mod bulk;
 mod ebook;
+mod history;
 mod imports;
 use imports::{checklist, selection_bar};
 mod personas;
@@ -61,7 +62,8 @@ struct Lookup {
 #[derive(Default)]
 struct ReviewView {
     current: Option<(Summary, Document)>,
-    old: Option<Document>,
+    old: Option<(Document, jobs::history::Diff)>,
+    history: Option<history::Versions>,
     expiry: String,
     review_page: usize,
     doc_filter: String,
@@ -253,6 +255,7 @@ impl Workspace {
         self.review.doc_filter.clear();
         self.review.current = None;
         self.review.old = None;
+        self.review.history = None;
         if let Some(d) = self.docs.first().cloned() {
             self.view(db, d)?;
         }
@@ -261,13 +264,16 @@ impl Workspace {
     fn view(&mut self, db: &Store, mut s: Summary) -> Result<()> {
         let doc = db.version(&self.owner, &s.key, s.head)?;
         self.review.old = if s.head > 1 {
-            Some(db.version(&self.owner, &s.key, s.head - 1)?)
+            let previous = db.version(&self.owner, &s.key, s.head - 1)?;
+            let diff = jobs::history::Diff::compare(&previous, &doc);
+            Some((previous, diff))
         } else {
             None
         };
         if s.head != s.live {
             s.policy = Default::default();
         }
+        self.review.history = None;
         self.review.expiry = days_left(s.policy.expires);
         self.review.review_page = 0;
         self.review.current = Some((s, doc));
@@ -313,9 +319,11 @@ impl Workspace {
                     )
                     .line()
                     .changed()
-                    && self.job.is_none()
                 {
-                    self.notice.clear();
+                    self.review.history = None;
+                    if self.job.is_none() {
+                        self.notice.clear();
+                    }
                 }
                 ui.spacer();
                 if self.job.is_some() {

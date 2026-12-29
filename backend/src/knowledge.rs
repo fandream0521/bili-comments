@@ -91,6 +91,11 @@ pub struct Policy {
     pub bv: String,
     pub expires: i64,
 }
+#[derive(Debug)]
+pub struct Revision {
+    pub number: i64,
+    pub saved: String,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub key: String,

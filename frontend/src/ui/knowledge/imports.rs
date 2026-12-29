@@ -298,6 +298,7 @@ impl Workspace {
             {
                 self.review.current = None;
                 self.review.old = None;
+                self.review.history = None;
             }
             self.bulk = Default::default();
             if finish {

@@ -79,6 +79,10 @@ impl Batch {
             ..Default::default()
         });
     }
+    pub(super) fn forget(&mut self, key: &str) {
+        self.selected.remove(key);
+        self.preview = None;
+    }
     pub(super) fn list(
         &mut self,
         ui: &mut Ui<'_>,
@@ -415,6 +419,7 @@ impl Workspace {
             } else {
                 self.review.current = None;
                 self.review.old = None;
+                self.review.history = None;
             }
         }
         Ok(())
