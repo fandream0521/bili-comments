@@ -153,7 +153,7 @@ pub fn terms(s: &str) -> String {
 }
 mod quests;
 #[cfg(test)]
-use quests::decode;
+pub(crate) use quests::decode;
 pub use quests::{Quest, Source, assemble, catalog};
 #[cfg(test)]
 mod tests {

@@ -21,6 +21,9 @@ impl Storage {
     pub fn database(&self) -> PathBuf {
         self.0.join("comments.db")
     }
+    pub fn embedding_model(&self) -> PathBuf {
+        self.0.join("Models").join("bge-small-zh-v1.5")
+    }
     pub fn profiles(&self) -> PathBuf {
         self.0.join("Profiles")
     }

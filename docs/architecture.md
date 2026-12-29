@@ -23,6 +23,10 @@
 
 运行 `cargo test --release --offline --locked -p bili-backend services::knowledge::search -- --nocapture` 可比较 10 份合成资料的 50 个固定问题。该测试覆盖格式、权限、排序及词表扩展，不代表真实站点或大型知识库效果。
 
+[语义检索](../backend/src/services/knowledge/search/semantic.rs) 通过同一权限查询读取最多 3,001 行，超限时要求缩小范围。查询时不持有跨推理的 SQLite 事务。按标题、说话人和正文的 SHA-256 缓存向量，重新检索时从数据库选择可见内容。返回前再次在新快照中检查每条命中的版本、正文与权限。切换账号时销毁工作线程及其缓存。模型只读取固定摘要的权重和词表，不写入 SQLite，不进入备份。
+
+[编码器](../backend/src/services/knowledge/search/bge.rs) 专用于 BGE-small-zh-v1.5 中文权重，使用 ndarray 在 CPU 上执行四层 Transformer，取归一化的首位向量。中文按字符处理，ASCII 字母和数字按 WordPiece 切分。其他语言的分词未做完整兼容性验证。正文按 420 字切分，相邻部分重叠 40 字，添加最多 48 字的标题和 32 字的说话人或小节。取各段最高余弦相似度，保留至少 0.30 的候选，再折叠重复并取最多 80 条。详见[评测说明](semantic-search.md)。
+
 ## 知识库版本历史
 
 [历史服务](../backend/src/services/knowledge/history.rs) 根据当前账号和资料标识读取版本号、保存时间，选择后才读取该版正文。对比结果保存片段下标，前端滚动和分页不重复计算差异。剧情按节点号匹配。普通资料用相同内容的出现次序配对，再取递增子序列作为对齐位置，避免构造二维比较表。

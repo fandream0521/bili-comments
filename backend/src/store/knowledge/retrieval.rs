@@ -4,6 +4,7 @@ enum Target<'a> {
     Exact(&'a str),
     Related(&'a str),
     Node(&'a Hit, u64),
+    Corpus(usize),
 }
 
 impl Store {
@@ -135,6 +136,15 @@ impl Store {
     ) -> Result<Option<Hit>> {
         Ok(self.hits(user, bv, "", for_ai, Target::Node(h, id))?.pop())
     }
+    pub(crate) fn corpus(
+        &self,
+        user: &str,
+        bv: &str,
+        scope: &str,
+        limit: usize,
+    ) -> Result<Vec<Hit>> {
+        self.hits(user, bv, scope, false, Target::Corpus(limit))
+    }
     fn hits(
         &self,
         user: &str,
@@ -148,6 +158,8 @@ impl Store {
         let filter = " WHERE (d.owner=?1 OR d.reader=?1) AND d.active AND (d.bv='' OR d.bv=?2) AND (d.expires=0 OR d.expires>unixepoch()) AND (?3='' OR c.chapter=?3) AND (?4=0 OR (d.remote AND d.publish))";
         let sql = if matches!(target, Target::Node(..)) {
             format!("{base}{filter} AND c.owner=?5 AND c.doc=?6 AND c.rev=?7 AND c.node=?8")
+        } else if matches!(target, Target::Corpus(_)) {
+            format!("{base}{filter} AND c.doc<>?5 ORDER BY c.rowid LIMIT ?6")
         } else {
             format!(
                 "{base} JOIN kb_fts ON kb_fts.rowid=c.rowid {filter} AND kb_fts MATCH ?5 AND c.doc<>?6 ORDER BY bm25(kb_fts,5,3,1),c.rowid LIMIT 80"
@@ -157,6 +169,9 @@ impl Store {
         let mut rows = match target {
             Target::Node(h, id) => {
                 q.query(params![user, bv, scope, for_ai, h.owner, h.key, h.rev, id])?
+            }
+            Target::Corpus(limit) => {
+                q.query(params![user, bv, scope, for_ai, GLOSSARY_KEY, limit])?
             }
             Target::Exact(fts) => q.query(params![user, bv, scope, for_ai, fts, ""])?,
             Target::Related(fts) => q.query(params![user, bv, scope, for_ai, fts, GLOSSARY_KEY])?,

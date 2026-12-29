@@ -110,7 +110,7 @@ impl Entry {
                 .split_whitespace()
                 .all(|w| self.path.contains(w) || self.category.contains(w))
     }
-    fn parse(&self, raw: &str) -> Result<Document> {
+    pub(crate) fn parse(&self, raw: &str) -> Result<Document> {
         let mut d = local(
             1,
             &self.name,

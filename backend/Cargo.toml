@@ -21,3 +21,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
 ] }
+ndarray = "0.16"
+sha2 = "0.10"
+libm = "0.2"

@@ -24,7 +24,11 @@ impl Workspace {
                 if self.lookup.pending.is_some() {
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                         ui.spinner();
-                        ui.text("正在检索本机资料…").muted();
+                        let status = match self.lookup.worker.progress() {
+                            Some((n,total)) => format!("本机向量匹配 {n} / {total}"),
+                            None => "正在检索本机资料…".into(),
+                        };
+                        ui.text(status).muted();
                         if ui.button("停止").small().outline().clicked() { self.lookup.clear(); }
                     });
                 } else if self.lookup.hits.is_empty() {
@@ -32,6 +36,8 @@ impl Workspace {
                         &self.lookup.feedback
                     } else if self.docs.is_empty() {
                         "选择剧情、原神资料，或导入本地文本与数据。审核启用后可以搜索。"
+                    } else if self.lookup.mode == Mode::Semantic {
+                        "输入完整问题，本机 BGE 模型会查找意思相近的原文。首次计算较慢，可先限定章节。"
                     } else if self.lookup.mode == Mode::Hybrid {
                         "试试「安柏送了什么？」。优先完整匹配，也查短词和个人词表中的同义词。"
                     } else {
@@ -39,6 +45,10 @@ impl Workspace {
                     })
                     .muted()
                     .w_fill();
+                    if self.lookup.mode == Mode::Semantic {
+                        ui.text("每次最多 3,000 个片段。相似度只表示语义接近，引用前请核对原文。")
+                            .w_fill().muted().text_sm();
+                    }
                     if self.lookup.mode == Mode::Hybrid {
                         ui.text("添加同义词　到「文本与数据」新建纯文本「检索词表」，每行一组，如 侦察骑士=安柏，审核启用后生效。")
                             .w_fill().muted().text_sm();

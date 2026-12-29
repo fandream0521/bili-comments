@@ -55,7 +55,11 @@ impl Lookup {
             let mode = ui
                 .select(
                     &mut self.mode,
-                    &[(Mode::Hybrid, "混合检索"), (Mode::Exact, "精确检索")],
+                    &[
+                        (Mode::Hybrid, "混合检索"),
+                        (Mode::Exact, "精确检索"),
+                        (Mode::Semantic, "语义检索"),
+                    ],
                 )
                 .w(114)
                 .aria_label("检索模式")

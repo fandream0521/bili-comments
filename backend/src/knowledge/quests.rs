@@ -38,7 +38,7 @@ pub fn catalog(data: Value) -> Result<Vec<Quest>> {
     ensure!(!quests.is_empty(), "任务目录为空");
     Ok(quests)
 }
-pub(super) fn decode(b: &[u8]) -> Result<Value> {
+pub(crate) fn decode(b: &[u8]) -> Result<Value> {
     let mut raw = Vec::new();
     let data = if b.starts_with(&[31, 139]) {
         flate2::read::GzDecoder::new(b)

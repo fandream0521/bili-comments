@@ -1,9 +1,12 @@
 //! Search is local. All candidate lists are read from the same authorized snapshot.
+mod bge;
+mod semantic;
 use super::{Hit, Result, Row, Store, Task};
 use crate::{
     knowledge::{GLOSSARY_KEY, terms},
     services::tasks::Worker,
 };
+use semantic::{Cache, Progress};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +14,7 @@ pub enum Mode {
     #[default]
     Hybrid,
     Exact,
+    Semantic,
 }
 
 pub struct Match {
@@ -29,10 +33,22 @@ impl From<Hit> for Match {
 }
 
 #[derive(Default)]
-pub struct Search(Worker<(), Vec<Match>>);
+pub struct Search {
+    worker: Worker<Cache, Vec<Match>>,
+    progress: Progress,
+}
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 impl Search {
     pub fn cancel(&self) {
-        self.0.cancel();
+        self.progress.cancel();
+        self.worker.cancel();
+    }
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        self.progress.snapshot()
     }
     pub fn query(
         &mut self,
@@ -49,7 +65,13 @@ impl Search {
             scope.to_owned(),
             text.to_owned(),
         );
-        self.0.run(db, move |db, _| {
+        self.cancel();
+        self.progress = Progress::default();
+        let progress = self.progress.clone();
+        self.worker.run(db, move |db, cache| {
+            if mode == Mode::Semantic {
+                return cache.query(db, &owner, &bv, &scope, &text, &progress);
+            }
             db.read_snapshot(|db| {
                 let exact = db.lookup(&owner, &bv, &text, &scope, false)?;
                 if mode == Mode::Exact {
@@ -68,7 +90,9 @@ impl Search {
     ) -> Task<Vec<Match>> {
         let (owner, scope) = (owner.to_owned(), scope.to_owned());
         let rows = rows[rows.len().saturating_sub(4)..].to_vec();
-        self.0.run(db, move |db, _| {
+        self.cancel();
+        self.progress = Progress::default();
+        self.worker.run(db, move |db, _| {
             Ok(db
                 .suggest(&owner, &rows, &scope)?
                 .into_iter()
@@ -294,9 +318,12 @@ fn hybrid(
         ));
     }
     ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    Ok(collapse(ranked.into_iter().map(|(_, m)| m)))
+}
+fn collapse(ranked: impl Iterator<Item = Match>) -> Vec<Match> {
     let mut seen = HashSet::new();
     let mut results = Vec::new();
-    for (_, mut item) in ranked {
+    for mut item in ranked {
         let line = &item.hit.line;
         let text = line.body.split_whitespace().collect::<Vec<_>>().join(" ");
         let key = text.trim_end_matches(['。', '！', '!', '.', '…']);
@@ -307,8 +334,11 @@ fn hybrid(
     // Reserve room for distinct results before including other sources.
     results.sort_by_key(|m| m.repeated);
     results.truncate(80);
-    Ok(results)
+    results
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod evaluation;

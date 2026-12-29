@@ -27,6 +27,9 @@ fn v2_kb_window() -> Result<()> {
     app.kb.writer.origin = Some(app.kb.personas.current().stamp());
     app.kb.writer.body = "看这段任务对白，安柏送的是风之翼。".into();
     app.kb.lookup.query = "安柏送了什么？".into();
+    if std::env::var_os("KB_SEMANTIC_RENDER").is_some() {
+        app.kb.lookup.mode = Mode::Semantic;
+    }
     app.kb.find(&app.db);
     app.kb.lookup.poll();
     assert_eq!(app.kb.lookup.visible().count(), 1);
