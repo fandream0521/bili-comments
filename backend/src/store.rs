@@ -18,6 +18,7 @@ mod sentiment;
 pub mod stats;
 pub mod tasks;
 pub mod throughput;
+pub(crate) mod vectors;
 #[cfg(test)]
 mod volume;
 

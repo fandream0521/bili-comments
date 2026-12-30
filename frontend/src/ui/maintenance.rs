@@ -6,6 +6,7 @@ use backend::services::storage::{Compaction, Usage};
 pub(super) struct Data {
     usage: Usage,
     compact: Option<Compaction>,
+    clearing: Option<backend::services::tasks::Task<()>>,
     restore_v2: bool,
     video: bool,
     target: String,
@@ -38,6 +39,7 @@ enum Action {
     Import(String),
     Remove(bool, String),
     Cache(bool),
+    Vectors,
     Compact,
 }
 fn options(files: Vec<String>) -> Vec<(String, String)> {
@@ -48,6 +50,28 @@ fn size(n: u64) -> String {
 }
 impl Library {
     pub(super) fn compacting(&mut self, ui: &mut Ui<'_>) -> bool {
+        if let Some(job) = &self.data.clearing {
+            if let Some(result) = job.poll() {
+                self.data.clearing = None;
+                self.data.loaded = false;
+                self.data.notice = match result {
+                    Ok(()) => "已清空本机向量缓存，模型与知识资料已保留".into(),
+                    Err(e) => format!("向量缓存清理未完成 · {e:#}"),
+                };
+                return false;
+            }
+            ui.column()
+                .fill()
+                .items_center()
+                .justify_center()
+                .gap(12)
+                .children(|ui| {
+                    ui.spinner();
+                    ui.heading("正在清理本机向量缓存");
+                });
+            ui.request_repaint_after(Duration::from_millis(100));
+            return true;
+        }
         let Some(job) = &self.data.compact else {
             return false;
         };
@@ -92,6 +116,11 @@ impl Library {
                 self.users.suspend();
                 self.comments_view.pager = Default::default();
                 self.data.compact = Some(self.storage.compact());
+                return Ok(String::new());
+            }
+            Action::Vectors => {
+                self.kb.release_index();
+                self.data.clearing = Some(self.storage.clear_vectors());
                 return Ok(String::new());
             }
             Action::Cache(keep_recent) => {
@@ -314,12 +343,16 @@ impl Library {
                         if *video { "视频" } else { "UID" }
                     ),
                     Action::Compact=>"将检查并压缩评论库，期间暂停其他操作。请先自行备份并预留约两倍数据库大小的可用空间。".into(),
+                    Action::Vectors=>"将清空本机全部账号的向量缓存。模型和资料不受影响，下次语义或融合检索需要重新计算。".into(),
                     Action::Cache(true)=>"仅保留最近下载的 32 MiB 图片，旧图可重新加载。".into(),
                     Action::Cache(false) => "将清空图片缓存，查看图片时会重新加载。".into(),
                     _ => String::new(),
                 };
                     ui.text(prompt).text_color(t.danger).w_fill();
-                    if !matches!(confirm, Action::Cache(_) | Action::Compact) {
+                    if !matches!(
+                        confirm,
+                        Action::Cache(_) | Action::Compact | Action::Vectors
+                    ) {
                         ui.text("操作前将自动备份。备份失败时将取消操作。").muted();
                     }
                     ui.row().w_fill().gap(12).children(|ui| {
@@ -356,6 +389,19 @@ impl Library {
                     }
                     if ui.button("清空图片缓存").ghost().disabled(busy).clicked() {
                         d.pending = Some(Action::Cache(false));
+                    }
+                });
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text(format!("知识库向量   {}", size(space.vectors)))
+                        .font_medium();
+                    ui.spacer();
+                    if ui
+                        .button("清空向量缓存")
+                        .ghost()
+                        .disabled(busy || space.vectors == 0)
+                        .clicked()
+                    {
+                        d.pending = Some(Action::Vectors);
                     }
                 });
                 ui.text("备份含评论、UID、任务、分类、知识、角色、草稿和分析报告。默认只恢复评论及采集记录，关联分类需复核。恢复后回复模拟暂停。")

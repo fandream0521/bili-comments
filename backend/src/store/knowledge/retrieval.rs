@@ -1,10 +1,13 @@
 use super::*;
 
+const FILTER: &str = " WHERE (d.owner=?1 OR d.reader=?1) AND d.active AND (d.bv='' OR d.bv=?2) AND (d.expires=0 OR d.expires>unixepoch()) AND (?3='' OR c.chapter=?3) AND (?4=0 OR (d.remote AND d.publish))";
+const JOIN: &str =
+    " FROM kb_chunks c JOIN kb_docs d ON d.owner=c.owner AND d.doc=c.doc AND d.live=c.rev";
+
 enum Target<'a> {
     Exact(&'a str),
     Related(&'a str),
     Node(&'a Hit, u64),
-    Corpus(usize),
 }
 
 impl Store {
@@ -136,6 +139,40 @@ impl Store {
     ) -> Result<Option<Hit>> {
         Ok(self.hits(user, bv, "", for_ai, Target::Node(h, id))?.pop())
     }
+
+    pub(crate) fn corpus_size(&self, user: &str, bv: &str, scope: &str) -> Result<usize> {
+        ensure!(!user.is_empty(), "未选择账号");
+        let sql = format!("SELECT count(*){JOIN}{FILTER} AND c.doc<>?5");
+        Ok(self
+            .0
+            .query_row(&sql, params![user, bv, scope, false, GLOSSARY_KEY], |r| {
+                r.get(0)
+            })?)
+    }
+
+    pub(crate) fn corpus_page(
+        &self,
+        user: &str,
+        bv: &str,
+        scope: &str,
+        after: i64,
+        limit: usize,
+    ) -> Result<(i64, Vec<Hit>)> {
+        ensure!(!user.is_empty(), "未选择账号");
+        let sql = format!(
+            "SELECT {COLUMNS},c.rowid{JOIN}{ORIGIN}{FILTER} AND c.doc<>?5 AND c.rowid>?6 ORDER BY c.rowid LIMIT ?7"
+        );
+        let mut q = self.0.prepare_cached(&sql)?;
+        let mut rows = q.query(params![user, bv, scope, false, GLOSSARY_KEY, after, limit])?;
+        let mut last = after;
+        let mut hits = Vec::new();
+        while let Some(r) = rows.next()? {
+            last = r.get(8)?;
+            hits.push(hit(r)?);
+        }
+        Ok((last, hits))
+    }
+    #[cfg(test)]
     pub(crate) fn corpus(
         &self,
         user: &str,
@@ -143,7 +180,7 @@ impl Store {
         scope: &str,
         limit: usize,
     ) -> Result<Vec<Hit>> {
-        self.hits(user, bv, scope, false, Target::Corpus(limit))
+        Ok(self.corpus_page(user, bv, scope, 0, limit)?.1)
     }
     fn hits(
         &self,
@@ -154,12 +191,10 @@ impl Store {
         target: Target<'_>,
     ) -> Result<Vec<Hit>> {
         ensure!(!user.is_empty(), "未选择账号");
-        let base = "SELECT c.owner,c.doc,c.rev,c.title,c.chapter,c.quest,c.line,o.origin FROM kb_chunks c JOIN kb_docs d ON d.owner=c.owner AND d.doc=c.doc AND d.live=c.rev LEFT JOIN kb_origins o ON o.owner=c.owner AND o.doc=c.doc AND o.rev=c.rev";
-        let filter = " WHERE (d.owner=?1 OR d.reader=?1) AND d.active AND (d.bv='' OR d.bv=?2) AND (d.expires=0 OR d.expires>unixepoch()) AND (?3='' OR c.chapter=?3) AND (?4=0 OR (d.remote AND d.publish))";
+        let base = format!("SELECT {COLUMNS}{JOIN}{ORIGIN}");
+        let filter = FILTER;
         let sql = if matches!(target, Target::Node(..)) {
             format!("{base}{filter} AND c.owner=?5 AND c.doc=?6 AND c.rev=?7 AND c.node=?8")
-        } else if matches!(target, Target::Corpus(_)) {
-            format!("{base}{filter} AND c.doc<>?5 ORDER BY c.rowid LIMIT ?6")
         } else {
             format!(
                 "{base} JOIN kb_fts ON kb_fts.rowid=c.rowid {filter} AND kb_fts MATCH ?5 AND c.doc<>?6 ORDER BY bm25(kb_fts,5,3,1),c.rowid LIMIT 80"
@@ -170,28 +205,30 @@ impl Store {
             Target::Node(h, id) => {
                 q.query(params![user, bv, scope, for_ai, h.owner, h.key, h.rev, id])?
             }
-            Target::Corpus(limit) => {
-                q.query(params![user, bv, scope, for_ai, GLOSSARY_KEY, limit])?
-            }
             Target::Exact(fts) => q.query(params![user, bv, scope, for_ai, fts, ""])?,
             Target::Related(fts) => q.query(params![user, bv, scope, for_ai, fts, GLOSSARY_KEY])?,
         };
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            out.push(Hit {
-                owner: r.get(0)?,
-                key: r.get(1)?,
-                rev: r.get(2)?,
-                title: r.get(3)?,
-                chapter: r.get(4)?,
-                quest: r.get(5)?,
-                line: serde_json::from_str(&r.get::<_, String>(6)?)?,
-                origin: r
-                    .get::<_, Option<String>>(7)?
-                    .map(|s| serde_json::from_str(&s))
-                    .transpose()?,
-            });
+            out.push(hit(r)?);
         }
         Ok(out)
     }
+}
+const COLUMNS: &str = "c.owner,c.doc,c.rev,c.title,c.chapter,c.quest,c.line,o.origin";
+const ORIGIN: &str = " LEFT JOIN kb_origins o ON o.owner=c.owner AND o.doc=c.doc AND o.rev=c.rev";
+fn hit(r: &rusqlite::Row<'_>) -> Result<Hit> {
+    Ok(Hit {
+        owner: r.get(0)?,
+        key: r.get(1)?,
+        rev: r.get(2)?,
+        title: r.get(3)?,
+        chapter: r.get(4)?,
+        quest: r.get(5)?,
+        line: serde_json::from_str(&r.get::<_, String>(6)?)?,
+        origin: r
+            .get::<_, Option<String>>(7)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?,
+    })
 }

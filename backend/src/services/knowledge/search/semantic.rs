@@ -1,9 +1,7 @@
-use super::{
-    Hit, Match, Store,
-    bge::{Encoder, Vector},
-    collapse,
-};
+use super::{Hit, Match, Store, bge::Encoder, collapse};
+use crate::store::vectors::{Index, Key};
 use anyhow::{Context, Result, ensure};
+use ndarray::ArrayView1;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -14,16 +12,31 @@ use std::{
 };
 
 // Keep one bounded in-memory cache per search worker. Never use the cache to determine visibility.
-const MAX: usize = 3000;
+const PAGE: usize = 128;
+const HOT: usize = 4096;
+// Version the input recipe together with the pinned checkpoint and tokenizer.
+fn digest(owner: &str, h: &Hit) -> Result<Key> {
+    Ok(Sha256::digest(serde_json::to_vec(&(
+        "bge-zh-354763b9-45bbac6b-420x380-v1",
+        owner,
+        &h.owner,
+        &h.title,
+        &h.line.who,
+        &h.line.body,
+    ))?)
+    .into())
+}
 #[derive(Default)]
 pub(super) struct Cache {
     encoder: Option<Encoder>,
-    vectors: HashMap<[u8; 32], Vec<Vector>>,
+    vectors: HashMap<Key, Vec<f32>>,
+    index: Option<Index>,
 }
 #[derive(Default)]
 struct State {
     total: AtomicUsize,
     done: AtomicUsize,
+    built: AtomicUsize,
     cancelled: AtomicBool,
 }
 #[derive(Clone, Default)]
@@ -32,6 +45,9 @@ impl Progress {
     pub fn snapshot(&self) -> Option<(usize, usize)> {
         let total = self.0.total.load(Relaxed);
         (total != 0).then(|| (self.0.done.load(Relaxed), total))
+    }
+    pub fn built(&self) -> usize {
+        self.0.built.load(Relaxed)
     }
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Relaxed);
@@ -64,9 +80,9 @@ fn passages(hit: &Hit) -> Vec<String> {
 // Drain a dynamic work list. Short dialogue nodes and long table records have very different costs.
 fn compute(
     encoder: &Encoder,
-    missing: &[([u8; 32], &Hit)],
+    missing: &[(Key, &Hit)],
     progress: &Progress,
-) -> Result<HashMap<[u8; 32], Vec<Vector>>> {
+) -> Result<HashMap<Key, Vec<f32>>> {
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -82,9 +98,10 @@ fn compute(
                         let mut parts = vec![];
                         for text in passages(hit) {
                             progress.check()?;
-                            parts.push(encoder.encode(&text));
+                            parts.extend(encoder.encode(&text));
                         }
                         entries.push((*key, parts));
+                        progress.0.built.fetch_add(1, Relaxed);
                         progress.0.done.fetch_add(1, Relaxed);
                     }
                     Ok(entries)
@@ -117,15 +134,18 @@ impl Cache {
         if !text.chars().any(char::is_alphanumeric) {
             return Ok(vec![]);
         }
-        let rows = db.corpus(owner, bv, scope, MAX + 1)?;
-        ensure!(
-            rows.len() <= MAX,
-            "语义检索一次最多覆盖 {MAX} 个片段，请限定章节或改用混合检索"
-        );
-        if rows.is_empty() {
+        let total = db.corpus_size(owner, bv, scope)?;
+        if total == 0 {
             return Ok(vec![]);
         }
-        progress.0.total.store(rows.len(), Relaxed);
+        progress.0.total.store(total, Relaxed);
+        if self.index.is_none() {
+            self.index = Some(Index::open(db)?);
+        }
+        let index = self.index.as_mut().expect("open index");
+        if total > HOT || self.vectors.len() + total > HOT * 2 {
+            self.vectors.clear();
+        }
         if self.encoder.is_none() {
             self.encoder = Some(Encoder::load(
                 &crate::services::storage::Storage::local().embedding_model(),
@@ -137,42 +157,90 @@ impl Cache {
             "为这个句子生成表示以用于检索相关文章：{}",
             text.trim()
         ));
-        let mut keep = std::collections::HashSet::new();
-        let mut missing = vec![];
-        let mut keys = Vec::with_capacity(rows.len());
-        for h in &rows {
+        let mut best = Vec::new();
+        let mut after = 0;
+        let mut scanned = 0;
+        while scanned < total {
             progress.check()?;
-            let key: [u8; 32] =
-                Sha256::digest(serde_json::to_vec(&(&h.title, &h.line.who, &h.line.body))?).into();
-            keys.push(key);
-            if keep.insert(key) && !self.vectors.contains_key(&key) {
-                missing.push((key, h));
-            }
-        }
-        self.vectors.retain(|id, _| keep.contains(id));
-        progress.0.done.store(rows.len() - missing.len(), Relaxed);
-        self.vectors.extend(compute(encoder, &missing, progress)?);
-        let mut ranked = Vec::new();
-        for (h, key) in rows.into_iter().zip(keys) {
-            progress.check()?;
-            let parts = self.vectors.get(&key).context("片段向量缺失")?;
-            let score = parts
+            let (next, rows) = db.corpus_page(owner, bv, scope, after, PAGE)?;
+            ensure!(
+                !rows.is_empty() && scanned + rows.len() <= total,
+                "检索范围变化，请重新检索"
+            );
+            after = next;
+            scanned += rows.len();
+            let keys = rows
                 .iter()
-                .map(|v| query.dot(v))
-                .fold(f32::NEG_INFINITY, f32::max);
-            if score >= 0.30 {
-                ranked.push((
-                    score,
-                    Match {
-                        hit: h,
-                        reason: format!("语义相似度 {score:.3}"),
-                        repeated: false,
-                    },
-                ));
+                .map(|h| digest(owner, h))
+                .collect::<Result<Vec<_>>>()?;
+            let cold = keys
+                .iter()
+                .copied()
+                .filter(|k| !self.vectors.contains_key(k))
+                .collect::<Vec<_>>();
+            let mut page = if cold.is_empty() {
+                HashMap::new()
+            } else {
+                index.load(&cold)?
+            };
+            let mut seen = std::collections::HashSet::new();
+            let missing = keys
+                .iter()
+                .copied()
+                .zip(&rows)
+                .filter(|(key, _)| {
+                    seen.insert(*key) && !self.vectors.contains_key(key) && !page.contains_key(key)
+                })
+                .collect::<Vec<_>>();
+            progress
+                .0
+                .done
+                .fetch_add(rows.len() - missing.len(), Relaxed);
+            let built = compute(encoder, &missing, progress)?;
+            progress.check()?;
+            index.save(&built)?;
+            page.extend(built);
+            for (h, key) in rows.into_iter().zip(keys) {
+                progress.check()?;
+                let parts = self
+                    .vectors
+                    .get(&key)
+                    .or_else(|| page.get(&key))
+                    .context("片段向量缺失")?;
+                let score = parts
+                    .chunks_exact(512)
+                    .map(|v| query.dot(&ArrayView1::from(v)))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if score >= 0.30 {
+                    best.push((score, h));
+                }
             }
+            if total <= HOT {
+                self.vectors.extend(page);
+            }
+            // Merge only the highest-scoring distinct passages and their best duplicates.
+            best.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut unique = std::collections::HashSet::new();
+            let mut repeats = vec![];
+            let mut top = vec![];
+            for item in best {
+                if super::repeated(&mut unique, &item.1) {
+                    repeats.push(item);
+                } else {
+                    top.push(item);
+                }
+                if top.len() == 80 {
+                    break;
+                }
+            }
+            top.extend(repeats.into_iter().take(80 - top.len()));
+            best = top;
         }
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let results = collapse(ranked.into_iter().map(|(_, m)| m));
+        let results = collapse(best.into_iter().map(|(score, hit)| Match {
+            hit,
+            reason: format!("语义相似度 {score:.3}"),
+            repeated: false,
+        }));
         // Encoding can take seconds. Re-check every returned passage in a fresh transaction.
         db.read_snapshot(|db| {
             for m in &results {
@@ -187,120 +255,5 @@ impl Cache {
         })
     }
 }
-#[test]
-fn cancellation_and_visibility_without_model() -> Result<()> {
-    let mut db = Store::open(":memory:")?;
-    let mut cache = Cache::default();
-    let p = Progress::default();
-    db.stage_docs(
-        "11",
-        &[crate::knowledge::Document::note("测试", "", "测试材料")],
-    )?;
-    assert!(cache.query(&db, "11", "", "", "测试", &p)?.is_empty());
-    assert!(
-        cache
-            .query(&db, "11", "", "", &"字".repeat(257), &p)
-            .is_err()
-    );
-    p.cancel();
-    assert!(cache.query(&db, "11", "", "", "测试", &p).is_err());
-    assert!(cache.encoder.is_none());
-    Ok(())
-}
-
-#[test]
-fn long_records_include_the_tail_and_share_boundaries() -> Result<()> {
-    let mut db = Store::open(":memory:")?;
-    let mut doc = crate::knowledge::Document::note("记录", "", "内容");
-    doc.lines[0].body = format!("{}最后一行", "行".repeat(3996));
-    db.stage_docs("11", std::slice::from_ref(&doc))?;
-    let policy = crate::knowledge::Policy {
-        active: true,
-        reader: "22".into(),
-        bv: "BV1pjmDznE1N".into(),
-        ..Default::default()
-    };
-    db.review("11", &doc.key(), 1, &policy)?;
-    assert!(db.corpus("22", "", "", 20)?.is_empty());
-    assert!(db.corpus("33", &policy.bv, "", 20)?.is_empty());
-    assert!(db.corpus("22", &policy.bv, "其他", 20)?.is_empty());
-    let hit = db.corpus("22", &policy.bv, "", 20)?.remove(0);
-    let parts = passages(&hit);
-    assert!(parts.last().unwrap().ends_with("最后一行"));
-    assert!(parts.iter().all(|s| s.chars().count() <= 502));
-    db.disable_doc("11", &doc.key())?;
-    assert!(db.corpus("22", &policy.bv, "", 20)?.is_empty());
-    Ok(())
-}
-
-#[test]
-#[ignore = "需安装本机 BGE 模型，使用临时库检查只读后台任务和权限变动"]
-fn semantic_disk_worker() -> Result<()> {
-    use super::{Mode, Search};
-    use crate::knowledge::{Document, Policy};
-    let path = std::env::temp_dir().join(format!(
-        "semantic-worker-{}-{}.db",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
-    {
-        let mut db = Store::open(&path)?;
-        let mut worker = Search::default();
-        let doc = Document::note("旅店", "", "这里夜间提供住宿。\n住宿须知：不要喧哗。");
-        db.stage_docs("11", std::slice::from_ref(&doc))?;
-        db.review(
-            "11",
-            &doc.key(),
-            1,
-            &Policy {
-                active: true,
-                ..Default::default()
-            },
-        )?;
-        let search = |worker: &mut Search, db: &Store| -> Result<Vec<Match>> {
-            let task = worker.query(db, "11", "", "", Mode::Semantic, "晚上能住在哪里");
-            let start = std::time::Instant::now();
-            loop {
-                if let Some(result) = task.poll() {
-                    return result;
-                }
-                ensure!(start.elapsed().as_secs() < 20, "后台查询超时");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        let cold = search(&mut worker, &db)?;
-        assert!(!cold.is_empty());
-        assert_eq!(worker.progress(), Some((2, 2)));
-        assert_eq!(cold[0].hit, search(&mut worker, &db)?[0].hit);
-        db.disable_doc("11", &doc.key())?;
-        assert!(search(&mut worker, &db)?.is_empty());
-    }
-    std::fs::remove_file(path)?;
-    Ok(())
-}
-#[test]
-fn too_many_passages_are_not_silently_truncated() -> Result<()> {
-    use crate::knowledge::{Document, Policy};
-    let mut db = Store::open(":memory:")?;
-    let doc = Document::note("资料", "", "整段\n".repeat(MAX + 1).as_str());
-    db.stage_docs("guest", std::slice::from_ref(&doc))?;
-    db.review(
-        "guest",
-        &doc.key(),
-        1,
-        &Policy {
-            active: true,
-            ..Default::default()
-        },
-    )?;
-    let mut cache = Cache::default();
-    let err = cache
-        .query(&db, "guest", "", "", "片段", &Progress::default())
-        .err()
-        .unwrap();
-    assert!(err.to_string().contains("限定章节"));
-    assert!(cache.encoder.is_none());
-    Ok(())
-}
+#[cfg(test)]
+mod tests;

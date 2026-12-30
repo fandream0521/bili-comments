@@ -221,6 +221,10 @@ impl Workspace {
         self.lookup.clear();
         self.lookup.query.clear();
     }
+    pub(super) fn release_index(&mut self) {
+        self.lookup.clear();
+        self.lookup.worker = Default::default();
+    }
     pub(super) fn stop_search(&mut self) {
         if self.lookup.pending.is_some() {
             self.lookup.clear();

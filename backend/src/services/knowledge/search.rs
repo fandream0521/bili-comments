@@ -15,6 +15,7 @@ pub enum Mode {
     Hybrid,
     Exact,
     Semantic,
+    Fusion,
 }
 
 pub struct Match {
@@ -47,6 +48,9 @@ impl Search {
         self.progress.cancel();
         self.worker.cancel();
     }
+    pub fn computed(&self) -> usize {
+        self.progress.built()
+    }
     pub fn progress(&self) -> Option<(usize, usize)> {
         self.progress.snapshot()
     }
@@ -69,8 +73,12 @@ impl Search {
         self.progress = Progress::default();
         let progress = self.progress.clone();
         self.worker.run(db, move |db, cache| {
-            if mode == Mode::Semantic {
-                return cache.query(db, &owner, &bv, &scope, &text, &progress);
+            if matches!(mode, Mode::Semantic | Mode::Fusion) {
+                let hits = cache.query(db, &owner, &bv, &scope, &text, &progress)?;
+                if mode == Mode::Fusion {
+                    return fusion(db, &owner, &bv, &scope, &text, hits);
+                }
+                return Ok(hits);
             }
             db.read_snapshot(|db| {
                 let exact = db.lookup(&owner, &bv, &text, &scope, false)?;
@@ -324,11 +332,7 @@ fn collapse(ranked: impl Iterator<Item = Match>) -> Vec<Match> {
     let mut seen = HashSet::new();
     let mut results = Vec::new();
     for mut item in ranked {
-        let line = &item.hit.line;
-        let text = line.body.split_whitespace().collect::<Vec<_>>().join(" ");
-        let key = text.trim_end_matches(['。', '！', '!', '.', '…']);
-        item.repeated =
-            !key.is_empty() && !seen.insert((line.who.clone(), line.option, key.to_owned()));
+        item.repeated = repeated(&mut seen, &item.hit);
         results.push(item);
     }
     // Reserve room for distinct results before including other sources.
@@ -342,3 +346,48 @@ mod tests;
 
 #[cfg(test)]
 mod evaluation;
+
+fn repeated(seen: &mut HashSet<(String, bool, String)>, hit: &Hit) -> bool {
+    let line = &hit.line;
+    let text = line.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let key = text.trim_end_matches(['。', '！', '!', '.', '…']);
+    !key.is_empty() && !seen.insert((line.who.clone(), line.option, key.to_owned()))
+}
+
+fn fusion(
+    db: &Store,
+    owner: &str,
+    bv: &str,
+    scope: &str,
+    text: &str,
+    semantic: Vec<Match>,
+) -> Result<Vec<Match>> {
+    let lexical = db.read_snapshot(|db| {
+        let exact = if text.split_whitespace().count() <= 12 {
+            db.lookup(owner, bv, text, scope, false)?
+        } else {
+            vec![]
+        };
+        hybrid(db, owner, bv, scope, text, exact)
+    })?;
+    let mut merged: Vec<(f64, Match)> = vec![];
+    let mut index = HashMap::new();
+    for (weight, list) in [(1.2, semantic), (1., lexical)] {
+        for (i, m) in list.into_iter().enumerate() {
+            let h = &m.hit;
+            let key = (h.owner.clone(), h.key.clone(), h.rev, h.line.id);
+            let score = weight / (5 + i) as f64;
+            if let Some(&id) = index.get(&key) {
+                let (value, item): &mut (f64, Match) = &mut merged[id];
+                *value += score;
+                item.reason.push_str(" · ");
+                item.reason.push_str(&m.reason);
+            } else {
+                index.insert(key, merged.len());
+                merged.push((score, m));
+            }
+        }
+    }
+    merged.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Ok(collapse(merged.into_iter().map(|(_, m)| m)))
+}

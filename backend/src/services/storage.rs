@@ -97,6 +97,7 @@ pub struct Usage {
     pub pages: u64,
     pub free: u64,
     pub images: u64,
+    pub vectors: u64,
     pub backups: u64,
     pub exports: u64,
     pub exchange: u64,
@@ -140,16 +141,22 @@ fn folder(path: PathBuf) -> Result<u64> {
 impl Storage {
     pub fn usage(&self, db: &Store) -> Result<Usage> {
         let (pages, free) = db.page_usage()?;
+        let vectors = crate::store::vectors::index_path(&self.database());
         Ok(Usage {
             main: bytes(self.database())?,
             wal: bytes(self.database().with_extension("db-wal"))?,
             pages,
             free,
             images: bytes(self.images())?,
+            vectors: bytes(&vectors)? + bytes(vectors.with_extension("db-wal"))?,
             backups: folder(self.backups())?,
             exports: folder(self.exports())?,
             exchange: folder(self.exchange())?,
         })
+    }
+    pub fn clear_vectors(&self) -> Task<()> {
+        let path = self.database();
+        Task::run(move || crate::store::vectors::clear(&path))
     }
     pub fn compact(&self) -> Compaction {
         let path = self.database();

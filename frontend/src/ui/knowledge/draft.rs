@@ -25,7 +25,7 @@ impl Workspace {
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                         ui.spinner();
                         let status = match self.lookup.worker.progress() {
-                            Some((n,total)) => format!("本机向量匹配 {n} / {total}"),
+                            Some((n,total)) => format!("已处理 {n} / {total} · 新算 {}", self.lookup.worker.computed()),
                             None => "正在检索本机资料…".into(),
                         };
                         ui.text(status).muted();
@@ -36,6 +36,8 @@ impl Workspace {
                         &self.lookup.feedback
                     } else if self.docs.is_empty() {
                         "选择剧情、原神资料，或导入本地文本与数据。审核启用后可以搜索。"
+                    } else if self.lookup.mode == Mode::Fusion {
+                        "同时查找关键词和语义相近的原文。适合带有人名、地点和专有名词的问题。"
                     } else if self.lookup.mode == Mode::Semantic {
                         "输入完整问题，本机 BGE 模型会查找意思相近的原文。首次计算较慢，可先限定章节。"
                     } else if self.lookup.mode == Mode::Hybrid {
@@ -45,8 +47,8 @@ impl Workspace {
                     })
                     .muted()
                     .w_fill();
-                    if self.lookup.mode == Mode::Semantic {
-                        ui.text("每次最多 3,000 个片段。相似度只表示语义接近，引用前请核对原文。")
+                    if matches!(self.lookup.mode, Mode::Semantic | Mode::Fusion) {
+                        ui.text("向量分批保存在本机，重启可复用。大库首次计算可能耗时较长，可先选章节。")
                             .w_fill().muted().text_sm();
                     }
                     if self.lookup.mode == Mode::Hybrid {

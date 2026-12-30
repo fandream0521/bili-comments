@@ -113,21 +113,27 @@ fn semantic_public() -> Result<()> {
     let corpus = db.corpus("guest", "", "", 3001)?;
     eprintln!("{} documents, {} passages", docs.len(), corpus.len());
     let mut cache = semantic::Cache::default();
-    let mut scores = [[0usize; 2]; 3];
-    let mut timings = [vec![], vec![], vec![]];
+    let mut scores = [[0usize; 2]; 4];
+    let mut timings = [vec![], vec![], vec![], vec![]];
     for (name, id, text) in CASES {
         let matches = |h: &Hit| match h.quest {
             Some(q) => q.to_string() == name && h.line.id == id as u64,
             None => h.title == name && h.line.source_line == Some(id),
         };
         ensure!(corpus.iter().any(matches), "缺少目标 {name} {id}");
-        for (i, mode) in [Mode::Exact, Mode::Hybrid, Mode::Semantic]
+        for (i, mode) in [Mode::Exact, Mode::Hybrid, Mode::Semantic, Mode::Fusion]
             .into_iter()
             .enumerate()
         {
             let start = Instant::now();
-            let results = if mode == Mode::Semantic {
-                cache.query(&db, "guest", "", "", text, &semantic::Progress::default())?
+            let results = if matches!(mode, Mode::Semantic | Mode::Fusion) {
+                let hits =
+                    cache.query(&db, "guest", "", "", text, &semantic::Progress::default())?;
+                if mode == Mode::Fusion {
+                    fusion(&db, "guest", "", "", text, hits)?
+                } else {
+                    hits
+                }
             } else {
                 Search::default()
                     .query(&db, "guest", "", "", mode, text)

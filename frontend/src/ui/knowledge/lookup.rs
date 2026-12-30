@@ -59,6 +59,7 @@ impl Lookup {
                         (Mode::Hybrid, "混合检索"),
                         (Mode::Exact, "精确检索"),
                         (Mode::Semantic, "语义检索"),
+                        (Mode::Fusion, "融合检索"),
                     ],
                 )
                 .w(114)
@@ -101,6 +102,14 @@ impl Lookup {
                 }
             }
             ui.spacer();
+            if self.focus.is_none()
+                && let Some((_, total)) = self.worker.progress()
+            {
+                let new = self.worker.computed();
+                ui.text(format!("复用 {} · 新算 {new}", total.saturating_sub(new)))
+                    .muted()
+                    .text_sm();
+            }
             if self.focus.is_some() && ui.button("返回结果").small().outline().clicked() {
                 self.focus = None;
             }

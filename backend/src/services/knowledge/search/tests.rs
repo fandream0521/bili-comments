@@ -324,3 +324,32 @@ fn read_only_worker_queries_disk_and_respects_result_limit() -> Result<()> {
     std::fs::remove_file(path)?;
     Ok(())
 }
+
+#[test]
+fn fusion_keeps_unique_sources_and_reasons() -> Result<()> {
+    let mut db = Store::open(":memory:")?;
+    activate(
+        &mut db,
+        "guest",
+        &[Document::note(
+            "蒙德",
+            "",
+            "安柏赠送了风之翼。\n城门口有一座桥。",
+        )],
+        &active(),
+    )?;
+    let body = db.corpus("guest", "", "", 10)?;
+    let semantic = body
+        .into_iter()
+        .map(|hit| Match {
+            hit,
+            reason: "语义相似度 0.7".into(),
+            repeated: false,
+        })
+        .collect();
+    let combined = fusion(&db, "guest", "", "", "风之翼", semantic)?;
+    assert_eq!(combined.len(), 2);
+    assert!(combined[0].reason.contains("关键词齐全") && combined[0].reason.contains("语义相似度"));
+    assert_eq!(combined[1].hit.line.id, 2);
+    Ok(())
+}

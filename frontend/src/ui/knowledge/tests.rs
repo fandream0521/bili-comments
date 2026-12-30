@@ -27,7 +27,9 @@ fn v2_kb_window() -> Result<()> {
     app.kb.writer.origin = Some(app.kb.personas.current().stamp());
     app.kb.writer.body = "看这段任务对白，安柏送的是风之翼。".into();
     app.kb.lookup.query = "安柏送了什么？".into();
-    if std::env::var_os("KB_SEMANTIC_RENDER").is_some() {
+    if std::env::var_os("KB_FUSION_RENDER").is_some() {
+        app.kb.lookup.mode = Mode::Fusion;
+    } else if std::env::var_os("KB_SEMANTIC_RENDER").is_some() {
         app.kb.lookup.mode = Mode::Semantic;
     }
     app.kb.find(&app.db);
@@ -112,11 +114,17 @@ fn v2_kb_window() -> Result<()> {
     app.kb.local.format = 2;
     for (dark, width, height) in [(false, 1240, 780), (true, 900, 575)] {
         let mut target = cpui::Offscreen::new(width as f32, height as f32, 1.)?;
-        for tab in 0..=9 {
+        for tab in 0..=10 {
+            app.nav.screen = if tab == 10 {
+                Screen::Settings
+            } else {
+                Screen::Knowledge
+            };
+            app.nav.tab = 3;
             let mut ctx = cpui::Context::new(theme(dark));
             app.kb.tab = if tab >= 7 { 1 } else { tab.min(5) };
             app.kb.review.history = None;
-            if tab >= 8 {
+            if (8..=9).contains(&tab) {
                 app.kb.open_history(&app.db)?;
                 let h = app.kb.review.history.as_mut().unwrap();
                 assert_eq!(h.data.chosen(), 2);
