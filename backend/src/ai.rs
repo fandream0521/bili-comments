@@ -62,7 +62,7 @@ pub fn analyze(
     );
     chat(url, model, key, &system, comments)
 }
-fn validate_endpoint(url: &str) -> Result<()> {
+pub(crate) fn validate_endpoint(url: &str) -> Result<()> {
     let uri = url
         .parse::<ureq::http::Uri>()
         .map_err(|_| anyhow::anyhow!("模型接口地址格式无效"))?;

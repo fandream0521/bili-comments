@@ -10,6 +10,7 @@ mod history;
 mod imports;
 use imports::{checklist, selection_bar};
 mod personas;
+mod qa;
 use backend::store::roles::Stamp;
 
 use backend::services::{
@@ -79,6 +80,7 @@ struct ReviewView {
 pub(super) struct Workspace {
     review: ReviewView,
     lookup: Lookup,
+    qa: qa::Chat,
     local: materials::LocalInput,
     quests: QuestSelection,
     bulk: bulk::Batch,
@@ -138,7 +140,7 @@ fn file_source(ui: &mut Ui<'_>, origin: Option<&Origin>, line: Option<usize>) {
 }
 impl Workspace {
     pub(super) fn busy(&self) -> bool {
-        self.job.is_some() || self.reviewing() || self.lookup.pending.is_some()
+        self.job.is_some() || self.reviewing() || self.lookup.pending.is_some() || self.qa.busy()
     }
     pub(super) fn tick(&mut self, ui: &mut Ui<'_>, db: &mut Store) {
         self.poll_review(ui, db);
@@ -221,7 +223,12 @@ impl Workspace {
         self.lookup.clear();
         self.lookup.query.clear();
     }
+    pub(super) fn leave(&mut self) {
+        self.stop_search();
+        self.qa.leave();
+    }
     pub(super) fn release_index(&mut self) {
+        self.qa.leave();
         self.lookup.clear();
         self.lookup.worker = Default::default();
     }
@@ -334,12 +341,15 @@ impl Workspace {
         let t = ui.theme();
         ui.column().fill().p(18).gap(12).children(|ui| {
             ui.row().w_fill().items_center().gap(15).children(|ui| {
-                ui.heading("知识库");
+                if ui.window_size().0 >= 1100. {
+                    ui.heading("知识库");
+                }
                 if ui
                     .tabs(
                         &mut self.tab,
                         &[
                             (0, "查证与草稿"),
+                            (6, "智能问答"),
                             (5, "回复角色"),
                             (1, "资料管理"),
                             (2, "原神剧情"),
@@ -351,6 +361,11 @@ impl Workspace {
                     .changed()
                 {
                     self.review.history = None;
+                    self.qa.leave();
+                    if self.tab == 6 {
+                        self.stop_search();
+                        self.lookup.worker = Default::default();
+                    }
                     if self.job.is_none() {
                         self.notice.clear();
                     }
@@ -392,6 +407,10 @@ impl Workspace {
             }
             ui.key(self.tab, |ui| {
                 result = match self.tab {
+                    6 => {
+                        self.qa.show(ui, db, owner, model, &self.docs);
+                        Ok(())
+                    }
                     1 => self.manage(ui, db),
                     2 => {
                         self.import(ui);

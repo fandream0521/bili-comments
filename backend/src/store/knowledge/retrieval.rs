@@ -7,7 +7,6 @@ const JOIN: &str =
 enum Target<'a> {
     Exact(&'a str),
     Related(&'a str),
-    Node(&'a Hit, u64),
 }
 
 impl Store {
@@ -137,7 +136,34 @@ impl Store {
         id: u64,
         for_ai: bool,
     ) -> Result<Option<Hit>> {
-        Ok(self.hits(user, bv, "", for_ai, Target::Node(h, id))?.pop())
+        Ok(self.node(user, bv, h, id, for_ai)?.map(|(hit, _)| hit))
+    }
+
+    /// A visible source may be local-only. Independent questions have no video scope.
+    pub(crate) fn question_access(&self, user: &str, h: &Hit) -> Result<Option<bool>> {
+        Ok(self
+            .node(user, "", h, h.line.id, false)?
+            .filter(|(current, _)| current == h)
+            .map(|(_, remote)| remote))
+    }
+
+    fn node(
+        &self,
+        user: &str,
+        bv: &str,
+        h: &Hit,
+        id: u64,
+        for_ai: bool,
+    ) -> Result<Option<(Hit, bool)>> {
+        ensure!(!user.is_empty(), "未选择账号");
+        let sql = format!(
+            "SELECT {COLUMNS},d.remote{JOIN}{ORIGIN}{FILTER} AND c.owner=?5 AND c.doc=?6 AND c.rev=?7 AND c.node=?8"
+        );
+        let mut q = self.0.prepare_cached(&sql)?;
+        let mut rows = q.query(params![user, bv, "", for_ai, h.owner, h.key, h.rev, id])?;
+        rows.next()?
+            .map(|row| Ok((hit(row)?, row.get(8)?)))
+            .transpose()
     }
 
     pub(crate) fn corpus_size(&self, user: &str, bv: &str, scope: &str) -> Result<usize> {
@@ -191,20 +217,11 @@ impl Store {
         target: Target<'_>,
     ) -> Result<Vec<Hit>> {
         ensure!(!user.is_empty(), "未选择账号");
-        let base = format!("SELECT {COLUMNS}{JOIN}{ORIGIN}");
-        let filter = FILTER;
-        let sql = if matches!(target, Target::Node(..)) {
-            format!("{base}{filter} AND c.owner=?5 AND c.doc=?6 AND c.rev=?7 AND c.node=?8")
-        } else {
-            format!(
-                "{base} JOIN kb_fts ON kb_fts.rowid=c.rowid {filter} AND kb_fts MATCH ?5 AND c.doc<>?6 ORDER BY bm25(kb_fts,5,3,1),c.rowid LIMIT 80"
-            )
-        };
+        let sql = format!(
+            "SELECT {COLUMNS}{JOIN}{ORIGIN} JOIN kb_fts ON kb_fts.rowid=c.rowid {FILTER} AND kb_fts MATCH ?5 AND c.doc<>?6 ORDER BY bm25(kb_fts,5,3,1),c.rowid LIMIT 80"
+        );
         let mut q = self.0.prepare_cached(&sql)?;
         let mut rows = match target {
-            Target::Node(h, id) => {
-                q.query(params![user, bv, scope, for_ai, h.owner, h.key, h.rev, id])?
-            }
             Target::Exact(fts) => q.query(params![user, bv, scope, for_ai, fts, ""])?,
             Target::Related(fts) => q.query(params![user, bv, scope, for_ai, fts, GLOSSARY_KEY])?,
         };

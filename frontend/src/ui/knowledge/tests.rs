@@ -12,6 +12,7 @@ fn v2_kb_window() -> Result<()> {
         1,
         &Policy {
             active: true,
+            remote: true,
             ..Default::default()
         },
     )?;
@@ -108,13 +109,25 @@ fn v2_kb_window() -> Result<()> {
             ),
         ],
     )?;
+    let glider = Document::note("滑翔指引", "动作", "装备风之翼后，可以在空中展开双翼滑翔。");
+    app.db.stage_docs("guest", std::slice::from_ref(&glider))?;
+    app.db.review(
+        "guest",
+        &glider.key(),
+        1,
+        &Policy {
+            active: true,
+            remote: true,
+            ..Default::default()
+        },
+    )?;
     app.kb.docs = app.db.documents("guest")?;
     app.kb.view(&app.db, app.kb.docs[0].clone())?;
     app.kb.notice.clear();
     app.kb.local.format = 2;
     for (dark, width, height) in [(false, 1240, 780), (true, 900, 575)] {
         let mut target = cpui::Offscreen::new(width as f32, height as f32, 1.)?;
-        for tab in 0..=10 {
+        for tab in 0..=13 {
             app.nav.screen = if tab == 10 {
                 Screen::Settings
             } else {
@@ -123,6 +136,13 @@ fn v2_kb_window() -> Result<()> {
             app.nav.tab = 3;
             let mut ctx = cpui::Context::new(theme(dark));
             app.kb.tab = if tab >= 7 { 1 } else { tab.min(5) };
+            if tab >= 11 {
+                app.kb.tab = 6;
+                app.report.url = "http://localhost:8080/v1/chat/completions".into();
+                app.report.model = "local".into();
+                app.report.deepseek = false;
+                app.kb.qa.example(&app.db, &app.report, tab)?;
+            }
             app.kb.review.history = None;
             if (8..=9).contains(&tab) {
                 app.kb.open_history(&app.db)?;

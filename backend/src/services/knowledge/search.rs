@@ -347,7 +347,7 @@ mod tests;
 #[cfg(test)]
 mod evaluation;
 
-fn repeated(seen: &mut HashSet<(String, bool, String)>, hit: &Hit) -> bool {
+pub(super) fn repeated(seen: &mut HashSet<(String, bool, String)>, hit: &Hit) -> bool {
     let line = &hit.line;
     let text = line.body.split_whitespace().collect::<Vec<_>>().join(" ");
     let key = text.trim_end_matches(['。', '！', '!', '.', '…']);

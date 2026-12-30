@@ -149,6 +149,7 @@ impl Workspace {
         Ok(())
     }
     pub(super) fn reload_review(&mut self, db: &Store, key: Option<&str>) -> Result<()> {
+        self.qa = Default::default();
         self.docs = db.documents(&self.owner)?;
         self.reset_search();
         self.writer.confirm = false;
