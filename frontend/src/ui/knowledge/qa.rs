@@ -1,5 +1,8 @@
 use super::*;
 use jobs::qa::{self, Candidate, LIMIT, Pending, Preview, Turn};
+use std::time::Instant;
+
+const QUIET: Duration = Duration::from_millis(650);
 
 #[derive(Default)]
 enum Stage {
@@ -13,6 +16,8 @@ enum Stage {
 #[derive(Default)]
 pub(super) struct Chat {
     lookup: Lookup,
+    manual: bool,
+    due: Option<Instant>,
     choices: Vec<Candidate>,
     selected: Vec<usize>,
     turns: Vec<Turn>,
@@ -31,11 +36,45 @@ impl Chat {
     }
 
     fn reset(&mut self) {
+        self.due = None;
         self.lookup.clear();
         self.choices.clear();
         self.selected.clear();
         self.stage = Stage::Select;
         self.message.clear();
+    }
+
+    fn edited(&mut self, now: Instant) {
+        self.reset();
+        if !self.manual && self.lookup.query.chars().any(char::is_alphanumeric) {
+            self.due = Some(now + QUIET);
+        }
+    }
+
+    fn select_recommended(&mut self) {
+        self.selected = self
+            .choices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.recommended.then_some(i))
+            .collect();
+    }
+
+    fn set_auto(&mut self, auto: bool, now: Instant) {
+        self.manual = !auto;
+        if self.choices.is_empty() {
+            self.edited(now);
+        } else if auto {
+            self.select_recommended();
+        } else {
+            self.selected.clear();
+        }
+    }
+
+    fn run_due(&mut self, db: &Store, owner: &str, now: Instant) {
+        if self.due.is_some_and(|deadline| now >= deadline) {
+            self.search(db, owner);
+        }
     }
 
     fn search(&mut self, db: &Store, owner: &str) {
@@ -70,8 +109,17 @@ impl Chat {
     fn poll(&mut self, db: &Store, owner: &str, model: &Analysis) -> Result<()> {
         if let Some(result) = self.lookup.pending.as_ref().and_then(Task::poll) {
             self.lookup.pending = None;
-            self.choices =
-                qa::candidates(db, owner, &self.lookup.scope, self.turns.last(), result?)?;
+            self.choices = qa::candidates(
+                db,
+                owner,
+                &self.lookup.scope,
+                &self.lookup.query,
+                self.turns.last(),
+                result?,
+            )?;
+            if !self.manual {
+                self.select_recommended();
+            }
             if self.choices.is_empty() {
                 self.message = "没有找到可用原文，请换个关键词或检查资料是否已启用。".into();
             } else if !self.choices.iter().any(|c| c.allowed) {
@@ -117,6 +165,14 @@ impl Chat {
                 .children(|ui| {
                     ui.row().w_fill().items_center().gap(6).children(|ui| {
                         ui.heading("知识问答");
+                        let mut auto = !self.manual;
+                        if ui
+                            .checkbox(&mut auto, "自动选材")
+                            .disabled(!matches!(self.stage, Stage::Select))
+                            .changed()
+                        {
+                            self.set_auto(auto, Instant::now());
+                        }
                         ui.spacer();
                         if !self.turns.is_empty()
                             && ui
@@ -139,8 +195,9 @@ impl Chat {
                         if run {
                             self.search(db, owner);
                         } else if self.lookup.query != old {
-                            self.reset();
+                            self.edited(Instant::now());
                         }
+                        self.run_due(db, owner, Instant::now());
                     }
                     if !self.message.is_empty() {
                         ui.text(&self.message)
@@ -157,6 +214,9 @@ impl Chat {
                 }
             });
         });
+        if let Some(due) = self.due {
+            ui.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
         if self.busy() {
             ui.request_repaint_after(Duration::from_millis(75));
         }
@@ -166,9 +226,13 @@ impl Chat {
         let t = ui.theme();
         if self.turns.is_empty() {
             ui.text("从资料里找答案").font_semibold();
-            ui.text("输入问题，查找本机原文。勾选依据并预览，确认后才会请求模型。")
-                .w_fill()
-                .muted();
+            ui.text(if self.manual {
+                "输入问题后按回车查找。勾选依据并预览，确认后才会请求模型。"
+            } else {
+                "输入停顿后自动查找，最多勾选 3 条相关原文。可手动调整，确认后才会请求模型。"
+            })
+            .w_fill()
+            .muted();
             if !self.busy()
                 && self.lookup.query.is_empty()
                 && ui.button("安柏送了什么？").outline().clicked()
@@ -182,7 +246,7 @@ impl Chat {
             .muted()
             .text_sm()
             .w_fill();
-        let busy = self.busy();
+        let busy = self.busy() || self.due.is_some();
         ui.key(
             (
                 "history",
@@ -350,11 +414,35 @@ impl Chat {
             Stage::Select => {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.heading("参考原文");
+                    if !self.choices.is_empty() {
+                        if ui
+                            .button("使用推荐")
+                            .small()
+                            .outline()
+                            .disabled(!self.choices.iter().any(|c| c.recommended))
+                            .clicked()
+                        {
+                            self.select_recommended();
+                        }
+                        if ui
+                            .button("清空")
+                            .small()
+                            .ghost()
+                            .disabled(self.selected.is_empty())
+                            .clicked()
+                        {
+                            self.selected.clear();
+                        }
+                    }
                     ui.spacer();
                     ui.text(format!("已选 {} / {LIMIT}", self.selected.len()))
                         .text_sm()
                         .muted();
                 });
+                if self.due.is_some() {
+                    ui.text("等待输入完成，可按回车立即查找。").muted().w_fill();
+                    return Ok(());
+                }
                 if self.choices.is_empty() {
                     ui.text(
                         "仅查找已审核、未限定视频的资料。未授权模型处理的原文也可以在这里阅读。",
@@ -365,6 +453,14 @@ impl Chat {
                     ui.text("准备资料").font_semibold();
                     ui.text("在「文本与数据」导入笔记，或从「原神剧情」「原神资料」选取内容。到「资料管理」审核启用。").w_fill().muted();
                     return Ok(());
+                }
+                if self.choices.iter().any(|c| c.allowed)
+                    && !self.choices.iter().any(|c| c.recommended)
+                {
+                    ui.text("没有足够相关的授权原文，请手动勾选或调整问题。")
+                        .text_sm()
+                        .muted()
+                        .w_fill();
                 }
                 ui.scroll()
                     .fill()
@@ -396,6 +492,8 @@ impl Chat {
                                         .font_semibold();
                                     if !c.allowed {
                                         ui.text("仅本机").text_sm().muted();
+                                    } else if c.recommended {
+                                        ui.text("推荐").text_sm().text_color(t.accent);
                                     }
                                 });
                                 ui.text(h.line.label()).selectable().w_fill();
@@ -423,67 +521,4 @@ impl Chat {
 }
 
 #[cfg(test)]
-impl Chat {
-    pub(super) fn example(&mut self, db: &Store, model: &Analysis, page: u8) -> Result<()> {
-        *self = Self::default();
-        let h = db.lookup("guest", "", "安柏", "", false)?.remove(0);
-        self.turns.push(Turn {
-            question: "安柏送了什么？".into(),
-            claims: vec![qa::Claim {
-                text: "安柏送的是风之翼。".into(),
-                quote: "安柏赠送风之翼".into(),
-                source: 1,
-                hit: h.clone(),
-            }],
-        });
-        self.lookup.query = "她送的风之翼有什么用？".into();
-        self.search(db, "guest");
-        self.poll(db, "guest", model)?;
-        assert!(self.choices[0].allowed);
-        self.selected.push(0);
-        match page {
-            12 => self.prepare(db, "guest", model)?,
-            13 => self.stage = Stage::Source(h),
-            _ => {}
-        }
-        Ok(())
-    }
-}
-
-#[test]
-fn qa_leaving_and_switching_accounts_discards_pending_data() -> Result<()> {
-    let mut db = Store::open(":memory:")?;
-    let d = Document::note("礼物", "", "安柏赠送风之翼。");
-    db.stage_docs("guest", std::slice::from_ref(&d))?;
-    db.review(
-        "guest",
-        &d.key(),
-        1,
-        &Policy {
-            active: true,
-            remote: true,
-            ..Default::default()
-        },
-    )?;
-    let mut ws = Workspace::default();
-    ws.init(&db, "guest")?;
-    let model = Analysis {
-        url: "http://localhost:1/chat".into(),
-        model: "local".into(),
-        ..Default::default()
-    };
-    ws.qa.example(&db, &model, 12)?;
-    assert!(matches!(ws.qa.stage, Stage::Review(_)));
-    ws.leave();
-    assert!(matches!(ws.qa.stage, Stage::Select));
-    assert!(ws.qa.selected.is_empty() && ws.qa.choices.is_empty());
-    ws.qa.search(&db, "guest");
-    assert!(ws.busy());
-    ws.leave();
-    ws.qa.poll(&db, "guest", &model)?;
-    assert!(!ws.busy() && ws.qa.choices.is_empty());
-    assert_eq!(ws.qa.turns.len(), 1);
-    ws.init(&db, "42")?;
-    assert!(ws.qa.turns.is_empty() && ws.qa.lookup.query.is_empty());
-    Ok(())
-}
+mod tests;

@@ -106,6 +106,7 @@ fn semantic_public() -> Result<()> {
             1,
             &Policy {
                 active: true,
+                remote: true,
                 ..Default::default()
             },
         )?;
@@ -114,6 +115,7 @@ fn semantic_public() -> Result<()> {
     eprintln!("{} documents, {} passages", docs.len(), corpus.len());
     let mut cache = semantic::Cache::default();
     let mut scores = [[0usize; 2]; 4];
+    let mut picks = [[0usize; 3]; 4];
     let mut timings = [vec![], vec![], vec![], vec![]];
     for (name, id, text) in CASES {
         let matches = |h: &Hit| match h.quest {
@@ -147,12 +149,23 @@ fn semantic_public() -> Result<()> {
                 .position(|m| matches(&m.hit));
             scores[i][0] += usize::from(pos == Some(0));
             scores[i][1] += usize::from(pos.is_some_and(|n| n < 5));
+            let choices =
+                crate::services::knowledge::qa::candidates(&db, "guest", "", text, None, results)?;
+            let chosen: Vec<_> = choices.iter().filter(|c| c.recommended).collect();
+            ensure!(chosen.len() <= 3, "选材超出限制");
+            picks[i][0] += usize::from(chosen.iter().any(|c| matches(&c.hit)));
+            picks[i][1] += chosen.len();
+            picks[i][2] += usize::from(chosen.is_empty());
             if i == 2 && pos.is_none_or(|n| n >= 5) {
                 eprintln!("semantic miss: {name} {id} {pos:?}");
             }
         }
     }
     for (i, t) in timings.iter_mut().enumerate() {
+        eprintln!(
+            "mode {i} selection [hits, total excerpts, abstentions] {:?}",
+            picks[i]
+        );
         let first = t.remove(0);
         t.sort();
         eprintln!(
@@ -161,5 +174,40 @@ fn semantic_public() -> Result<()> {
         );
     }
     assert!(scores[2][0] >= 30 && scores[2][1] >= 40);
+    let mut unrelated = [0; 3];
+    for text in [
+        "怎样清理洗衣机的滤网",
+        "咖啡机的磨豆粗细怎么调",
+        "地铁月票如何办理",
+        "南极企鹅冬天怎么生活",
+        "烤箱预热需要多久",
+        "上海到北京的高铁票多少钱",
+        "怎样把手机照片传到电脑",
+        "太阳系行星公转周期",
+        "篮球比赛三分线有多远",
+        "哪里有自行车维修店",
+    ] {
+        let semantic = cache.query(&db, "guest", "", "", text, &semantic::Progress::default())?;
+        let lexical = hybrid(
+            &db,
+            "guest",
+            "",
+            "",
+            text,
+            db.lookup("guest", "", text, "", false)?,
+        )?;
+        let fused = fusion(&db, "guest", "", "", text, semantic.clone())?;
+        for (i, hits) in [lexical, semantic, fused].into_iter().enumerate() {
+            let choices =
+                crate::services::knowledge::qa::candidates(&db, "guest", "", text, None, hits)?;
+            if let Some(first) = choices.iter().find(|c| c.recommended) {
+                unrelated[i] += 1;
+                eprintln!("off-topic {i} {text}: {}", first.reason);
+            }
+        }
+    }
+    eprintln!("off-topic questions with picks [hybrid, semantic, fusion] {unrelated:?}");
+    assert!(picks[1][0] >= 35 && picks[3][0] >= 40);
+    assert_eq!(unrelated, [0; 3]);
     Ok(())
 }

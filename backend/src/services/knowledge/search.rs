@@ -18,7 +18,17 @@ pub enum Mode {
     Fusion,
 }
 
+/// Keep selection signals separate from localized match explanations.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Relevance {
+    pub body_terms: usize,
+    pub alias: bool,
+    pub similarity: Option<f32>,
+}
+
+#[derive(Clone)]
 pub struct Match {
+    pub(super) relevance: Relevance,
     pub hit: Hit,
     pub reason: String,
     pub repeated: bool,
@@ -27,6 +37,7 @@ impl From<Hit> for Match {
     fn from(hit: Hit) -> Self {
         Self {
             hit,
+            relevance: Relevance::default(),
             reason: String::new(),
             repeated: false,
         }
@@ -83,7 +94,17 @@ impl Search {
             db.read_snapshot(|db| {
                 let exact = db.lookup(&owner, &bv, &text, &scope, false)?;
                 if mode == Mode::Exact {
-                    return Ok(exact.into_iter().map(Match::from).collect());
+                    let terms = tokens(&text);
+                    return Ok(exact
+                        .into_iter()
+                        .map(|hit| {
+                            let mut item = Match::from(hit);
+                            item.relevance.body_terms =
+                                body_matches(&terms, &item.hit.line.body.to_ascii_lowercase())
+                                    .len();
+                            item
+                        })
+                        .collect());
                 }
                 hybrid(db, &owner, &bv, &scope, &text, exact)
             })
@@ -110,7 +131,7 @@ impl Search {
     }
 }
 
-fn tokens(query: &str) -> Vec<String> {
+pub(super) fn tokens(query: &str) -> Vec<String> {
     let mut out = vec![];
     for group in query.split_whitespace() {
         let clean = group.trim_matches(|c: char| !c.is_alphanumeric());
@@ -232,6 +253,18 @@ struct Evidence {
     score: usize,
 }
 
+fn body_matches<'a>(words: &'a [String], body: &str) -> Vec<&'a String> {
+    let body_terms = terms(body);
+    let set: HashSet<_> = body_terms.split_whitespace().collect();
+    words
+        .iter()
+        .filter(|s| {
+            set.contains(s.as_str())
+                || (!s.is_ascii() && s.chars().count() == 1 && body.contains(*s))
+        })
+        .collect()
+}
+
 fn hybrid(
     db: &Store,
     owner: &str,
@@ -282,15 +315,11 @@ fn hybrid(
     let mut ranked = Vec::new();
     for (h, mut e) in candidates {
         let body = h.line.body.to_ascii_lowercase();
-        let body_terms = terms(&body);
-        let set: HashSet<_> = body_terms.split_whitespace().collect();
-        let matches = words
-            .iter()
-            .filter(|s| {
-                set.contains(s.as_str())
-                    || (!s.is_ascii() && s.chars().count() == 1 && body.contains(*s))
-            })
-            .collect::<Vec<_>>();
+        let matches = body_matches(&words, &body);
+        let mut relevance = Relevance {
+            body_terms: matches.len(),
+            ..Default::default()
+        };
         let mut reasons = Vec::new();
         if e.exact {
             reasons.push("关键词齐全".to_string());
@@ -305,11 +334,13 @@ fn hybrid(
         if e.synonym {
             if let Some(word) = aliases.iter().find(|word| {
                 if word.is_ascii() {
-                    set.contains(word.as_str())
+                    body.split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|s| s == word.as_str())
                 } else {
                     body.contains(word.as_str())
                 }
             }) {
+                relevance.alias = true;
                 e.score += 18;
                 reasons.push(format!("词表关联 {word}"));
             } else {
@@ -320,6 +351,7 @@ fn hybrid(
             (e.exact, e.score),
             Match {
                 hit: h,
+                relevance,
                 reason: reasons.join(" · "),
                 repeated: false,
             },
@@ -380,6 +412,9 @@ fn fusion(
             if let Some(&id) = index.get(&key) {
                 let (value, item): &mut (f64, Match) = &mut merged[id];
                 *value += score;
+                // The semantic list is merged first, followed by lexical matches.
+                item.relevance.body_terms = m.relevance.body_terms;
+                item.relevance.alias = m.relevance.alias;
                 item.reason.push_str(" · ");
                 item.reason.push_str(&m.reason);
             } else {

@@ -238,6 +238,10 @@ impl Cache {
         }
         let results = collapse(best.into_iter().map(|(score, hit)| Match {
             hit,
+            relevance: super::Relevance {
+                similarity: Some(score),
+                ..Default::default()
+            },
             reason: format!("语义相似度 {score:.3}"),
             repeated: false,
         }));

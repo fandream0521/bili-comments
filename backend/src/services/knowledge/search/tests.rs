@@ -343,6 +343,10 @@ fn fusion_keeps_unique_sources_and_reasons() -> Result<()> {
         .into_iter()
         .map(|hit| Match {
             hit,
+            relevance: Relevance {
+                similarity: Some(0.7),
+                ..Default::default()
+            },
             reason: "语义相似度 0.7".into(),
             repeated: false,
         })
@@ -350,6 +354,8 @@ fn fusion_keeps_unique_sources_and_reasons() -> Result<()> {
     let combined = fusion(&db, "guest", "", "", "风之翼", semantic)?;
     assert_eq!(combined.len(), 2);
     assert!(combined[0].reason.contains("关键词齐全") && combined[0].reason.contains("语义相似度"));
+    assert_eq!(combined[0].relevance.similarity, Some(0.7));
+    assert_eq!(combined[0].relevance.body_terms, 2);
     assert_eq!(combined[1].hit.line.id, 2);
     Ok(())
 }
